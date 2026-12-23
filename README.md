@@ -43,9 +43,13 @@ Safety / control model:
 
 - `Ctrl+Alt+K` or the HUD button: pause/resume. While paused both MCP servers
   refuse tool calls.
-- `Ctrl+Alt+Q` or «Закрыть доступ»: latch paused, remove the HUD, exit the
-  `windows_control` server. Windows-MCP then refuses everything with `LOCKED`
-  too. Restart OpenCode to bring the servers back (they start paused).
+- `Ctrl+Alt+Q` or «Закрыть доступ»: latch closed+paused, clear tasks and hide
+  the HUD/glow, but **keep the server connected**. Both MCP servers refuse tools
+  while closed. The next tool call from an agent shows the user a topmost Yes/No
+  access request dialog (default No, 90s timeout). Only the user's Yes reopens
+  access (HUD returns, the requested call runs); No keeps it closed.
+- `Ctrl+Alt+K` / tray icon: pause/resume, or reopen after `Ctrl+Alt+Q`. No
+  OpenCode restart needed.
 - HUD and edge glow are excluded from agent screenshots (`WDA_EXCLUDEFROMCAPTURE`).
 - The agent's virtual cursor never moves the user's pointer.
 - Memory-friendly: heavy `opencv`/`numpy` template matching runs in a short-lived

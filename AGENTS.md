@@ -11,7 +11,9 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 3. Do not mock or bypass the installer; report any prerequisite/error verbatim.
 4. Restart OpenCode after install, then tell the user:
    - the HUD panel is mandatory while control is active;
-   - `Ctrl+Alt+K` pauses/resumes, `Ctrl+Alt+Q` closes control access;
+   - `Ctrl+Alt+K` pauses/resumes/reopens, `Ctrl+Alt+Q` closes access (hides HUD
+     and keeps the server connected; the next tool call asks the user via a
+     Yes/No dialog for permission);
    - press `Ctrl+Alt+K` if the panel shows ПАУЗА.
 
 ## Runtime rules for agents using the MCP

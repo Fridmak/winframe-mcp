@@ -59,7 +59,6 @@ PAUSED_SHOW_S = 900.0
 HUD_PATH = killswitch.STATE_DIR / "hud.json"
 HUD_POS_PATH = killswitch.STATE_DIR / "hud-pos.json"
 ACTIVITY_PATH = killswitch.STATE_DIR / "activity.json"
-CLOSE_REQUEST_PATH = killswitch.STATE_DIR / "close.request"
 
 # Palette — dark navy card, warm orange accent, amber/grey when paused.
 TEXT = (241, 245, 249, 255)
@@ -878,7 +877,6 @@ class ClaudeCursor:
         self._window_h = 0
         self._hud_shown = False
         self._hud_want_visible = False
-        self._closing = False
         self._hud_sig = None
         self._hud_dirty = False
         self._hover: str | None = None
@@ -1012,19 +1010,16 @@ class ClaudeCursor:
             self._hud_dirty = True
             return
         if action == "close":
-            self._closing = True
-            self._state.set_paused(True)
+            # Hide the panel/glow but keep the MCP server connected: agents can
+            # still call it and will be asked for access by the user dialog.
+            self._state.close_access()
             for path in (HUD_PATH, ACTIVITY_PATH):
                 try:
                     path.unlink()
                 except OSError:
                     pass
-            try:
-                CLOSE_REQUEST_PATH.parent.mkdir(parents=True, exist_ok=True)
-                CLOSE_REQUEST_PATH.write_text(str(time.time()), encoding="utf-8")
-            except OSError:
-                pass
             self._hide_hud()
+            self._hide_cursor()
             if self._edge is not None:
                 self._edge.hide()
 
@@ -1079,7 +1074,7 @@ class ClaudeCursor:
                          extra, self._hover, self._press)
 
     def _poll_hud(self, now: float, paused: bool) -> None:
-        if self._closing:
+        if self._state.is_closed():
             self._hide_hud()
             return
         self._hud_dirty = False

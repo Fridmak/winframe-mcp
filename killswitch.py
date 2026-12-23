@@ -1,6 +1,8 @@
-"""Kill switch: a paused/active state shared by every server instance, toggled by the
-user with Ctrl+Alt+K or by clicking the tray icon. Ctrl+Alt+Q closes control
-access completely: it latches the paused state and exits the server process.
+"""Kill switch: a paused/active/closed state shared by every server instance,
+toggled by the user with Ctrl+Alt+K or by clicking the tray icon. Ctrl+Alt+Q
+closes control access: it latches paused+closed, hides the HUD/glow, and keeps
+the MCP server connected so agents can still call it (and get a clear refusal)
+until the user reopens access with Ctrl+Alt+K or the tray icon.
 
 The state lives in a small JSON file so it survives restarts and is seen by all
 Claude sessions. One server instance owns the hotkeys and tray icon; the others
@@ -17,43 +19,64 @@ from pathlib import Path
 
 STATE_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "windows-control"
 STATE_PATH = STATE_DIR / "control-state.json"
-CLOSE_REQUEST_PATH = STATE_DIR / "close.request"
 
 
 class ControlState:
     def __init__(self, path: Path = STATE_PATH):
         self.path = Path(path)
         self._lock = threading.Lock()
-        self._cache: tuple[float, bool] | None = None  # (mtime, paused)
+        self._cache: tuple[float, bool, bool] | None = None  # (mtime, paused, closed)
 
-    def is_paused(self) -> bool:
+    def _read(self) -> tuple[bool, bool]:
         try:
             mtime = self.path.stat().st_mtime
         except FileNotFoundError:
-            return False
+            return False, False
         if self._cache and self._cache[0] == mtime:
-            return self._cache[1]
+            return self._cache[1], self._cache[2]
         try:
-            paused = bool(json.loads(self.path.read_text(encoding="utf-8"))["paused"])
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            paused = bool(data["paused"])
+            closed = bool(data.get("closed", False))
         except (OSError, ValueError, KeyError, TypeError):
             # An unreadable kill switch must not silently mean "go".
-            paused = True
-        self._cache = (mtime, paused)
-        return paused
+            paused, closed = True, False
+        self._cache = (mtime, paused, closed)
+        return paused, closed
 
-    def set_paused(self, paused: bool) -> None:
+    def is_paused(self) -> bool:
+        return self._read()[0]
+
+    def is_closed(self) -> bool:
+        return self._read()[1]
+
+    def set_state(self, paused: bool, closed: bool = False) -> None:
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"paused": paused, "changed_at": time.time()}),
-                           encoding="utf-8")
+            tmp.write_text(json.dumps({"paused": paused, "closed": closed,
+                                       "changed_at": time.time()}), encoding="utf-8")
             os.replace(tmp, self.path)
             # mtime granularity can hide two writes in the same tick; drop the cache.
             self._cache = None
 
+    def set_paused(self, paused: bool) -> None:
+        self.set_state(paused, False)
+
+    def close_access(self) -> None:
+        self.set_state(True, True)
+
+    def reopen(self) -> None:
+        self.set_state(False, False)
+
     def toggle(self) -> bool:
-        new = not self.is_paused()
-        self.set_paused(new)
+        paused, closed = self._read()
+        if closed:
+            # Ctrl+Alt+K / tray click on a closed panel reopens access.
+            self.set_state(False, False)
+            return False
+        new = not paused
+        self.set_state(new, False)
         return new
 
 
@@ -104,29 +127,30 @@ def _controller_loop(state: ControlState, on_change) -> None:
     tray_msg = win32con.WM_USER + TRAY_MSG_OFFSET
     ctx = {"owner": False, "shown": None, "hwnd": None}
 
-    def tip(paused: bool) -> str:
-        return ("Claude control: PAUSED (Ctrl+Alt+K resume, Ctrl+Alt+Q close)" if paused
-                else "Claude control: ACTIVE (Ctrl+Alt+K pause, Ctrl+Alt+Q close)")
+    def state_key() -> str:
+        if state.is_closed():
+            return "closed"
+        return "paused" if state.is_paused() else "active"
+
+    def tip(key: str) -> str:
+        if key == "closed":
+            return "Claude control: CLOSED (Ctrl+Alt+K to reopen)"
+        if key == "paused":
+            return "Claude control: PAUSED (Ctrl+Alt+K resume, Ctrl+Alt+Q close)"
+        return "Claude control: ACTIVE (Ctrl+Alt+K pause, Ctrl+Alt+Q close)"
 
     def refresh_icon(force: bool = False):
         if not ctx["owner"]:
             return
-        if CLOSE_REQUEST_PATH.exists():
-            try:
-                CLOSE_REQUEST_PATH.unlink()
-            except OSError:
-                pass
-            close_access()
-            return
-        paused = state.is_paused()
-        if ctx["shown"] == paused and not force:
+        key = state_key()
+        if ctx["shown"] == key and not force:
             return
         data = (ctx["hwnd"], 0, win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP,
-                tray_msg, icons["paused" if paused else "active"], tip(paused))
+                tray_msg, icons["active" if key == "active" else "paused"], tip(key))
         try:
             win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY if ctx["shown"] is not None
                                       else win32gui.NIM_ADD, data)
-            ctx["shown"] = paused
+            ctx["shown"] = key
         except win32gui.error:
             ctx["shown"] = None  # explorer restarted; re-add next poll
 
@@ -137,25 +161,23 @@ def _controller_loop(state: ControlState, on_change) -> None:
             on_change(paused)
 
     def close_access():
-        """Latch paused, remove the HUD and tray icon, then terminate the server."""
-        state.set_paused(True)
-        for path in (STATE_DIR / "hud.json", STATE_DIR / "activity.json",
-                     CLOSE_REQUEST_PATH):
+        """Latch closed+paused, clear the task/HUD data and hide the overlay.
+
+        The server process stays alive: MCP tools remain callable and answer
+        with a refusal until the user reopens access (Ctrl+Alt+K / tray icon).
+        """
+        state.close_access()
+        for path in (STATE_DIR / "hud.json", STATE_DIR / "activity.json"):
             try:
                 path.unlink()
             except OSError:
                 pass
-        try:
-            if ctx["shown"] is not None:
-                win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (ctx["hwnd"], 0))
-        except win32gui.error:
-            pass
+        refresh_icon(force=True)
         if on_change:
             try:
                 on_change(True)
             except Exception:
                 pass
-        os._exit(0)
 
     def try_own():
         registered = []

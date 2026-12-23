@@ -70,5 +70,5 @@ if (-not $SkipTests) {
 Write-Host ""
 Write-Host "Installed. Restart OpenCode to load the new MCP servers."
 Write-Host "The panel is mandatory: desktop tools run only while the HUD is visible and active."
-Write-Host "Hotkeys: Ctrl+Alt+K = pause/resume, Ctrl+Alt+Q = close control access."
+Write-Host "Hotkeys: Ctrl+Alt+K = pause/resume/reopen, Ctrl+Alt+Q = close access/hide HUD (server stays connected)."
 Write-Host "After restart press Ctrl+Alt+K once if the panel says PAUSED."

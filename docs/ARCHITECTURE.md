@@ -17,8 +17,9 @@
   supersampling): per-monitor edge glow, compact task/status HUD with
   Pause/Resume and Close-access buttons, virtual `AI` cursor. Always visible
   while the server runs; excluded from screen capture.
-- `killswitch.py` — shared `control-state.json`, `Ctrl+Alt+K` toggle,
-  `Ctrl+Alt+Q` close, tray icon, close-request marker handling.
+- `killswitch.py` — shared `control-state.json` (`paused`, `closed`),
+  `Ctrl+Alt+K` toggle/reopen, `Ctrl+Alt+Q` close, tray icon; the process stays
+  connected when access is closed.
 - `safety.py`, `resources.py`, `routing.py` — download/install command filter,
   process-kill safety, launch resource limits, message routing tables.
 - `install/` — installer helper scripts and pinned Windows-MCP 0.9.1 patches.
@@ -44,8 +45,10 @@ start.
 
 1. No `windows_control` or `windows_mcp` tool executes unless the HUD window is
    visible and the kill switch state is not paused.
-2. `Ctrl+Alt+Q` latches paused and exits `windows_control`; Windows-MCP tools
-   then refuse with `LOCKED`.
+2. `Ctrl+Alt+Q` latches paused+closed and hides the HUD/glow without exiting
+   `windows_control`; both MCP servers stay connected and refuse tools. A
+   guarded tool call while closed shows the user a default-No Yes/No access
+   request dialog; only the user's Yes reopens access (and the call proceeds).
 3. HUD/edge/cursor overlays use `WDA_EXCLUDEFROMCAPTURE` and never become the
    foreground window; user pointer is never moved by the virtual cursor.
 4. `find_on_screen` executes OpenCV off-process so the idle server stays small.

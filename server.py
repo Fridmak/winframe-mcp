@@ -131,8 +131,11 @@ YOUR OWN CURSOR (the user keeps theirs):
   * hotkey and mouse_drag always borrow the real input briefly; use them sparingly.
   * The user can PAUSE you at any time (Ctrl+Alt+K or the tray icon). While paused
     every tool refuses. Stop, tell the user, and wait. Never try to resume yourself.
-  * The user can CLOSE control access completely with Ctrl+Alt+Q: the server exits
-    and stays paused if restarted. Do not try to circumvent that.
+  * The user can CLOSE access with Ctrl+Alt+Q or the HUD button: the panel/glow hide
+    and every tool refuses, but the server stays connected. The next tool call shows
+    the user a Yes/No access request dialog; if they approve, access reopens and the
+    call runs; if they decline or ignore it, stop and wait. Never try to reopen or
+    bypass access yourself.
 
 HARD RULES:
   * NEVER download or install anything without the user's explicit OK in chat.
@@ -222,9 +225,43 @@ PAUSED_MSG = ("PAUSED by the user (kill switch, Ctrl+Alt+K / tray icon). Every t
               "Do not try to resume control yourself.")
 HUD_LOCKED_MSG = ("LOCKED: the status panel (HUD) is not visible on screen. Desktop tools "
                   "are disabled until the panel is shown. Do not try to work around it; "
-                  "tell the user to restart the windows_control MCP server.")
+                  "ask the user to press Ctrl+Alt+K to reopen access.")
+ACCESS_DENIED_MSG = ("ACCESS DENIED: the user declined or did not answer the access request. "
+                     "Access stays closed; do not retry automatically. Stop and wait for the user.")
 FAILSAFE_MSG = ("FAILSAFE: the user moved the mouse to the top-left corner (emergency stop). "
                 "Stop all actions now and ask the user how to proceed.")
+
+_access_request_lock = threading.Lock()
+
+
+def _request_access(tool: str) -> bool:
+    """Ask the user (topmost Yes/No dialog, default No) to reopen closed access."""
+    if not killswitch.STATE.is_closed():
+        return True
+    if not _access_request_lock.acquire(blocking=False):
+        return False  # another access request is already pending
+    try:
+        if not killswitch.STATE.is_closed():
+            return True
+        if _confirm_pending.is_set():
+            return False
+        approved = _ask_user(
+            "WinFrame MCP - запрос доступа",
+            "Агент просит доступ к управлению компьютером.\n\n"
+            f"Инструмент: {tool}\n\n"
+            "Разрешить? Да - открыть плашку и выполнить действие; "
+            "Нет - оставить доступ закрытым.",
+            timeout_s=90,
+        )
+        if not approved:
+            _audit("ACCESS_DENIED", tool=tool)
+            return False
+        killswitch.STATE.reopen()
+        _audit("ACCESS_GRANTED", tool=tool)
+        _wait_hud_visible(2.0)
+        return True
+    finally:
+        _access_request_lock.release()
 
 
 def _hud_visible() -> bool:
@@ -273,6 +310,10 @@ def _guard(fn, as_list: bool = False):
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        if _MAIN_STARTED and fn.__name__ != "control_status" and killswitch.STATE.is_closed():
+            if not _request_access(fn.__name__):
+                _audit("ACCESS_REFUSAL", tool=fn.__name__)
+                return [ACCESS_DENIED_MSG] if as_list else ACCESS_DENIED_MSG
         if (reason := _blocked_reason(fn.__name__)):
             return [reason] if as_list else reason
         if _MAIN_STARTED and fn.__name__ != "control_status" and not _wait_hud_visible():
@@ -1282,7 +1323,8 @@ def control_status() -> str:
     h = _TARGET["hwnd"]
     return json.dumps({
         "control": "PAUSED" if paused else "ACTIVE",
-        "kill_switch": "Ctrl+Alt+K pause/resume; Ctrl+Alt+Q close control access (user only)",
+        "access_closed": killswitch.STATE.is_closed(),
+        "kill_switch": "Ctrl+Alt+K pause/resume (or reopen closed); Ctrl+Alt+Q close access/hide HUD (user only)",
         "target_window": _title(h) if h and win32gui.IsWindow(h) else None,
         "user_cursor": list(win32api.GetCursorPos()),
         "hud_visible": _hud_visible(),

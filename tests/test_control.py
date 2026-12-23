@@ -215,3 +215,48 @@ def test_encode_native_and_scaled_notes(server_with_state):
     assert "120x60" in note and "1 image px = 1 screen px" in note
     _, note2 = server._encode(server.PILImage.new("RGB", (120, 60), "white"), 0, 0, 60)
     assert "1 image px = 2.000 screen px" in note2
+
+def test_closed_state_latches_and_reopens(tmp_path):
+    path = tmp_path / "state.json"
+    s = ControlState(path)
+    s.close_access()
+    assert s.is_paused() is True
+    assert s.is_closed() is True
+    assert ControlState(path).is_closed() is True
+    # Ctrl+Alt+K / tray click on a closed state reopens active.
+    assert s.toggle() is False
+    assert s.is_paused() is False
+    assert s.is_closed() is False
+    s.close_access()
+    s.reopen()
+    assert s.is_paused() is False and s.is_closed() is False
+    # A normal pause does not set closed; set_paused clears closed.
+    s.set_paused(True)
+    assert s.is_paused() is True and s.is_closed() is False
+
+
+def test_guard_requests_access_when_closed(server_with_state, monkeypatch):
+    server, state = server_with_state
+    monkeypatch.setattr(server, "_MAIN_STARTED", True)
+    monkeypatch.setattr(server, "_touch_activity", lambda: None)
+    monkeypatch.setattr(server, "_wait_hud_visible", lambda timeout=1.5: True)
+    state.close_access()
+    requests = []
+
+    def deny(tool):
+        requests.append(tool)
+        return False
+
+    monkeypatch.setattr(server, "_request_access", deny)
+    calls = []
+    assert server._guard(lambda: calls.append(1))() == server.ACCESS_DENIED_MSG
+    assert calls == [] and requests == ["<lambda>"]
+
+    def approve(tool):
+        requests.append(tool)
+        state.reopen()
+        return True
+
+    monkeypatch.setattr(server, "_request_access", approve)
+    assert server._guard(lambda: "ran")() == "ran"
+    assert requests[-1] == "<lambda>"
