@@ -49,10 +49,21 @@ def hud_visible() -> bool:
 
 
 def paused_state() -> bool:
-    """Fail closed: unreadable/missing state counts as paused."""
+    """Read the kill switch; a missing file on first run means active.
+
+    Corrupt/unreadable existing state still fails closed to paused. A missing
+    control-state.json is normal on a fresh install (nothing toggled yet) and
+    the visible HUD already proves windows_control is running.
+    """
     state = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "windows-control" / "control-state.json"
     try:
-        return bool(json.loads(state.read_text(encoding="utf-8"))["paused"])
+        raw = state.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        return bool(json.loads(raw)["paused"])
     except Exception:
         return True
 

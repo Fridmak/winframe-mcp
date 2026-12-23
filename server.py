@@ -1417,6 +1417,10 @@ def batch(actions: list[dict], stop_on_error: bool = True) -> str:
 
 
 if __name__ == "__main__":
+    # Fresh installs have no state file: create it explicitly as ACTIVE so
+    # Windows-MCP and the HUD agree there is nothing paused yet.
+    if not killswitch.STATE.path.exists():
+        killswitch.STATE.set_paused(False)
     # A HUD or heartbeat left over from a previous server process must not reappear.
     cleared = False
     for name in ("hud.json", "activity.json", "close.request"):
