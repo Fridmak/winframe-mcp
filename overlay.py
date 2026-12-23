@@ -6,7 +6,7 @@ windows (WS_EX_LAYERED + UpdateLayeredWindow) that are topmost, never activated
 and excluded from screen capture (WDA_EXCLUDEFROMCAPTURE). The edge glow is a
 thin luminous frame around every monitor, click-through and never focused. The
 HUD is a compact card with Pause / Close-access buttons, draggable with its
-position saved. WINCTL_OVERLAY_CAPTURE=1 disables the capture exclusion for
+position saved. WINFRAME_OVERLAY_CAPTURE=1 disables the capture exclusion for
 local visual debugging only.
 
 The Win32 message loop runs on its own daemon thread; other threads only talk
@@ -42,7 +42,7 @@ IDLE_HIDE_S = 15.0
 GLIDE_STEPS, GLIDE_MS = 8, 14
 TICK_MS = 40
 WDA_EXCLUDEFROMCAPTURE = 0x11
-DEBUG_CAPTURE = os.environ.get("WINCTL_OVERLAY_CAPTURE") == "1"
+DEBUG_CAPTURE = os.environ.get("WINFRAME_OVERLAY_CAPTURE") == "1"
 
 HUD_W = 400
 HUD_MAX_TASKS = 6
@@ -724,7 +724,7 @@ class _EdgeGlow:
                     ex = (_WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW
                           | _WS_EX_TOPMOST | _WS_EX_NOACTIVATE)
                     hwnd = _user32.CreateWindowExW(
-                        ex, "STATIC", "WasmGate edge glow", _WS_POPUP,
+                        ex, "STATIC", "WinFrame edge glow", _WS_POPUP,
                         x, y, w, h, None, None, self._hinstance, None)
                     if not hwnd:
                         continue
@@ -939,7 +939,7 @@ class ClaudeCursor:
         ex = (_WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW
               | _WS_EX_TOPMOST | _WS_EX_NOACTIVATE)
         self._cursor_hwnd = _user32.CreateWindowExW(
-            ex, "STATIC", "WasmGate cursor", _WS_POPUP, 0, 0, CURSOR_W, CURSOR_H,
+            ex, "STATIC", "WinFrame cursor", _WS_POPUP, 0, 0, CURSOR_W, CURSOR_H,
             None, None, self._hinstance, None)
         if self._cursor_hwnd:
             self._cursor_dib = _Dib(CURSOR_W, CURSOR_H, self._screen_dc)
@@ -958,7 +958,7 @@ class ClaudeCursor:
         # ---- HUD window (custom class so it can receive mouse input) ----
         wc = win32gui.WNDCLASS()
         wc.hInstance = win32api.GetModuleHandle(None)
-        wc.lpszClassName = f"WasmGateHud{os.getpid()}"
+        wc.lpszClassName = f"WinFrameHud{os.getpid()}"
         wc.lpfnWndProc = self._wndproc
         self._cur_hand = win32gui.LoadCursor(0, win32con.IDC_HAND)
         self._cur_sizeall = win32gui.LoadCursor(0, win32con.IDC_SIZEALL)
@@ -969,7 +969,7 @@ class ClaudeCursor:
             pass
         ex_hud = _WS_EX_LAYERED | _WS_EX_TOOLWINDOW | _WS_EX_TOPMOST | _WS_EX_NOACTIVATE
         self._hud_hwnd = win32gui.CreateWindowEx(
-            ex_hud, wc.lpszClassName, "WasmGate HUD", win32con.WS_POPUP,
+            ex_hud, wc.lpszClassName, "WinFrame HUD", win32con.WS_POPUP,
             0, 0, 10, 10, 0, 0, wc.hInstance, None)
         _user32.SetTimer(self._hud_hwnd, _TIMER_TICK, TICK_MS, None)
         self._tick()

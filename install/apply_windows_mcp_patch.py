@@ -2,7 +2,7 @@
 
 - installs the mandatory HUD/paused gate into every Windows-MCP tool
 - makes executable lookup resolve bare names via PATH (notepad, python, ...)
-- rewrites Russian/English tool instructions to point GUI work at windows_control
+- rewrites Russian/English tool instructions to point GUI work at winframe
 - writes the Windows-MCP config that disables built-in desktop control and GUI tools
 
 Safe to run more than once. Only targets Windows-MCP 0.9.1.
@@ -24,17 +24,17 @@ PATCH_DIR = HERE / "windows_mcp_patches"
 EN_INSTRUCTIONS = (
     "This server is used for Windows system tasks: PowerShell, FileSystem, Registry, "
     "Process, Clipboard, Notification, Scrape. All tools are disabled unless the "
-    "windows_control status panel is visible and control is active; for screen, mouse, "
-    "keyboard, window and application control use the windows_control MCP server "
+    "winframe status panel is visible and control is active; for screen, mouse, "
+    "keyboard, window and application control use the winframe MCP server "
     "(virtual AI cursor, background input, update_hud task panel). Do not use "
     "Windows-MCP tools for GUI work."
 )
 RU_INSTRUCTIONS = (
     "Этот сервер используется для системных задач Windows: PowerShell, FileSystem, "
     "Registry, Process, Clipboard, Notification, Scrape. Все инструменты отключены, "
-    "пока не видна плашка windows_control и управление не активно; для управления "
+    "пока не видна плашка winframe и управление не активно; для управления "
     "экраном, мышью, клавиатурой, окнами и приложениями используйте MCP-сервер "
-    "windows_control (виртуальный курсор AI, фоновый ввод, панель задач update_hud). "
+    "winframe (виртуальный курсор AI, фоновый ввод, панель задач update_hud). "
     "Не используйте инструменты Windows-MCP для работы с GUI."
 )
 

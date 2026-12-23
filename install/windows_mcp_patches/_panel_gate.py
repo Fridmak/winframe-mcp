@@ -1,6 +1,6 @@
-"""Gate Windows-MCP system tools on the windows-control status panel.
+"""Gate Windows-MCP system tools on the WinFrame status panel.
 
-System tools run only while the windows-control HUD is visible and control is
+System tools run only while the WinFrame HUD is visible and control is
 active. If the user closed access from the HUD/hotkey (panel hidden, paused),
 the first tool call shows the user a Yes/No access request dialog; only a
 physical Yes click reopens access. The server stays connected throughout.
@@ -17,11 +17,11 @@ from ctypes import wintypes
 from pathlib import Path
 
 LOCKED_MSG = (
-    "LOCKED: the windows-control status panel (HUD) is not visible on screen. "
+    "LOCKED: the WinFrame status panel (HUD) is not visible on screen. "
     "Ask the user to press Ctrl+Alt+K to reopen access; do not try to work around it."
 )
 PAUSED_MSG = (
-    "PAUSED by the user (windows-control kill switch). Every system MCP tool is "
+    "PAUSED by the user (WinFrame kill switch). Every system MCP tool is "
     "disabled. Stop, tell the user you are paused, and wait for them to resume."
 )
 ACCESS_DENIED_MSG = (
@@ -32,7 +32,7 @@ _user32 = ctypes.windll.user32
 
 
 def _state_path() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "windows-control" / "control-state.json"
+    return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "winframe" / "control-state.json"
 
 
 def read_state() -> tuple[bool, bool]:
@@ -65,7 +65,7 @@ def _reopen_state() -> None:
 
 
 def hud_visible() -> bool:
-    """True when a visible top-level WasmGateHud window exists on this desktop."""
+    """True when a visible top-level WinFrameHud window exists on this desktop."""
     found = False
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -74,7 +74,7 @@ def hud_visible() -> bool:
         if _user32.IsWindowVisible(hwnd):
             cls = ctypes.create_unicode_buffer(128)
             _user32.GetClassNameW(hwnd, cls, 128)
-            if cls.value.startswith("WasmGateHud"):
+            if cls.value.startswith("WinFrameHud"):
                 found = True
                 return False
         return True

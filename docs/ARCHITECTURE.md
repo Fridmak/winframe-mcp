@@ -2,7 +2,7 @@
 
 ## Components
 
-- `server.py` — MCP server `windows_control` (26 tools). Loads lazily
+- `server.py` — MCP server `winframe` (26 tools). Loads lazily
   `uiautomation`, `mss`, and runs OpenCV/NumPy template matching in a
   short-lived subprocess (`find_on_screen`). All tools except `control_status`
   are wrapped by `_guard`: paused check, HUD-visible gate, fail-safe corner
@@ -25,11 +25,11 @@
 - `install/` — installer helper scripts and pinned Windows-MCP 0.9.1 patches.
 - Windows-MCP (separate MIT package, `windows-mcp==0.9.1`) supplies system
   tools and is gated by `install/windows_mcp_patches/_panel_gate.py` (visible
-  `WasmGateHud` window + unpaused `control-state.json`).
+  `WinFrameHud` window + unpaused `control-state.json`).
 
 ## State and data
 
-`%LOCALAPPDATA%\windows-control`:
+`%LOCALAPPDATA%\winframe`:
 - `control-state.json` — `{paused, changed_at}`, fail-closed when corrupt.
 - `hud.json` — title/tasks/active/target, written by `update_hud`.
 - `activity.json` — heartbeat/target written on actions.
@@ -43,10 +43,10 @@ start.
 
 ## Invariants
 
-1. No `windows_control` or `windows_mcp` tool executes unless the HUD window is
+1. No `winframe` or `winframe_system` tool executes unless the HUD window is
    visible and the kill switch state is not paused.
 2. `Ctrl+Alt+Q` latches paused+closed and hides the HUD/glow without exiting
-   `windows_control`; both MCP servers stay connected and refuse tools. A
+   `winframe`; both MCP servers stay connected and refuse tools. A
    guarded tool call while closed shows the user a default-No Yes/No access
    request dialog; only the user's Yes reopens access (and the call proceeds).
 3. HUD/edge/cursor overlays use `WDA_EXCLUDEFROMCAPTURE` and never become the

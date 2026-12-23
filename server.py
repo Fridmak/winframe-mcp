@@ -1,4 +1,4 @@
-"""windows-control — Windows desktop controller MCP server.
+"""WinFrame — Windows desktop controller MCP server.
 
 Gives an MCP client (Claude Code) mouse, keyboard, screen-vision, UI Automation,
 window and program control over this Windows machine, with two hard rules:
@@ -59,10 +59,10 @@ logging.basicConfig(
     handlers=[RotatingFileHandler(LOG_PATH, maxBytes=256 * 1024, backupCount=2,
                                   encoding="utf-8")],
 )
-log = logging.getLogger("windows-control")
+log = logging.getLogger("winframe")
 
 LIMITS = resources.Limits()
-SHOT_MAX_WIDTH = int(os.environ.get("WINCTL_SHOT_MAX_WIDTH", "0") or 0)
+SHOT_MAX_WIDTH = int(os.environ.get("WINFRAME_SHOT_MAX_WIDTH", "0") or 0)
 
 # Windows Claude opened: hwnd -> info. Memory reclaim only ever touches these,
 # never windows the user opened.
@@ -168,7 +168,7 @@ TASKS PANEL (HUD):
     and clear=True only returns it to the compact status view.
 """
 
-mcp = MCPServer("windows-control", instructions=INSTRUCTIONS, version="1.0.0")
+mcp = MCPServer("winframe", instructions=INSTRUCTIONS, version="1.0.0")
 
 
 # --------------------------------------------------------------------- helpers

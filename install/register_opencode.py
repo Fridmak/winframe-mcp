@@ -1,4 +1,4 @@
-"""Merge windows_control + windows_mcp into the user's global OpenCode config."""
+"""Merge winframe + winframe_system into the user's global OpenCode config."""
 from __future__ import annotations
 
 import argparse
@@ -15,8 +15,8 @@ def default_config() -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, default=default_config())
-    parser.add_argument("--python", required=True, help="venv python.exe for windows_control")
-    parser.add_argument("--server", required=True, help="path to windows-control-mcp server.py")
+    parser.add_argument("--python", required=True, help="venv python.exe for winframe")
+    parser.add_argument("--server", required=True, help="path to winframe-mcp server.py")
     parser.add_argument("--windows-mcp-exe", required=True, help="path to windows-mcp.exe")
     parser.add_argument("--timeout-ms", type=int, default=60000)
     args = parser.parse_args()
@@ -40,13 +40,13 @@ def main() -> int:
     if not isinstance(servers, dict):
         raise SystemExit("existing config key 'mcp.servers' is not an object")
 
-    servers["windows_control"] = {
+    servers["winframe"] = {
         "type": "local",
         "command": [str(Path(args.python).resolve()), str(Path(args.server).resolve())],
         "environment": {"PYTHONUTF8": "1"},
         "timeout": {"startup": 71000, "catalog": args.timeout_ms, "execution": 600000},
     }
-    servers["windows_mcp"] = {
+    servers["winframe_system"] = {
         "type": "local",
         "command": [str(Path(args.windows_mcp_exe).resolve()), "serve"],
         "environment": {
@@ -65,7 +65,7 @@ def main() -> int:
     tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
-    print(f"Registered windows_control and windows_mcp in {path}")
+    print(f"Registered winframe and winframe_system in {path}")
     return 0
 
 

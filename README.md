@@ -28,13 +28,13 @@ If it shows **ПАУЗА**, the user must press `Ctrl+Alt+K` (or click «Про�
 
 Two local MCP servers:
 
-- **`windows_control`** (26 tools): Windows desktop GUI control — screen
+- **`winframe`** (26 tools): Windows desktop GUI control — screen
   screenshots (native 1:1 by default), mouse/keyboard (background window
   messages/UIA first, brief real-cursor fallback), UI Automation find/click,
   windows/programs, virtual AI cursor, edge glow + task HUD, `batch` for up to
   50 sequential actions in one call, clipboard-free Unicode input, and a hard
   gate: **every tool refuses while the HUD is not visible or control is paused**.
-- **`windows_mcp`** (8 system tools, patched Windows-MCP 0.9.1): `PowerShell`,
+- **`winframe_system`** (8 system tools, patched Windows-MCP 0.9.1): `PowerShell`,
   `FileSystem`, `Registry`, `Process`, `Clipboard`, `Notification`, `Scrape`,
   `ControlStatus`. Built-in Windows-MCP desktop control and GUI tools are
   disabled; all system tools are gated on the same HUD + active state.
@@ -84,12 +84,12 @@ It performs:
 
 ## Updating / maintaining patches
 
-`windows_control` is this repository's own code. `Windows-MCP` is an external
+`winframe` is this repository's own code. `Windows-MCP` is an external
 package: its patches live in `install/windows_mcp_patches/` and are applied by
 `install/apply_windows_mcp_patch.py`; an external `uv tool upgrade` overwrites
 them, so rerun the patch script after upgrading (version is pinned to 0.9.1).
 
-State files live in `%LOCALAPPDATA%\windows-control`:
+State files live in `%LOCALAPPDATA%\winframe`:
 `control-state.json`, `hud.json`, `activity.json`, `hud-pos.json` and tray icons.
 `actions.log` in the repo directory is rotated automatically.
 

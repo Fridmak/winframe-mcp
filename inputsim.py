@@ -1,4 +1,4 @@
-"""Lightweight real mouse/keyboard input for windows-control.
+"""Lightweight real mouse/keyboard input for WinFrame.
 
 PyAutoGUI's import pulls OpenCV, NumPy and Pillow (~250 MB committed) just to
 move the pointer and press keys. This module uses pywin32 directly, keeps the

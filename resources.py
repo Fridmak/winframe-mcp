@@ -17,13 +17,13 @@ MB = 1024 * 1024
 class Limits:
     # Soft tier: headroom a heavy app (browser, IDE, Office, game) needs to start
     # without pushing Windows into hard paging.
-    min_free_mb: int = int(os.environ.get("WINCTL_MIN_FREE_MB", 1500))
-    max_mem_percent: float = float(os.environ.get("WINCTL_MAX_MEM_PERCENT", 88))
+    min_free_mb: int = int(os.environ.get("WINFRAME_MIN_FREE_MB", 1500))
+    max_mem_percent: float = float(os.environ.get("WINFRAME_MAX_MEM_PERCENT", 88))
     # Hard tier: below this even a light app (Notepad, Calculator) is refused.
-    hard_min_free_mb: int = int(os.environ.get("WINCTL_HARD_MIN_FREE_MB", 600))
-    hard_max_mem_percent: float = float(os.environ.get("WINCTL_HARD_MAX_MEM_PERCENT", 95))
-    max_cpu_percent: float = float(os.environ.get("WINCTL_MAX_CPU_PERCENT", 92))
-    max_own_apps: int = int(os.environ.get("WINCTL_MAX_APPS", 8))
+    hard_min_free_mb: int = int(os.environ.get("WINFRAME_HARD_MIN_FREE_MB", 600))
+    hard_max_mem_percent: float = float(os.environ.get("WINFRAME_HARD_MAX_MEM_PERCENT", 95))
+    max_cpu_percent: float = float(os.environ.get("WINFRAME_MAX_CPU_PERCENT", 92))
+    max_own_apps: int = int(os.environ.get("WINFRAME_MAX_APPS", 8))
 
 
 # Apps cheap enough (<~100 MB) to open even when RAM is tight.

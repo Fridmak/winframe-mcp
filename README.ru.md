@@ -22,11 +22,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
 
 ## Что внутри
 
-- **`windows_control`** — 26 инструментов: скриншоты 1:1, мышь/клавиатура
+- **`winframe`** — 26 инструментов: скриншоты 1:1, мышь/клавиатура
   (фон → при необходимости реальный курсор), UIA, окна/программы, виртуальный
   курсор, рамка + HUD, `batch` до 50 действий за вызов, гейт: без видимой
   плашки или на паузе инструменты не работают.
-- **`windows_mcp`** — 8 системных инструментов (`PowerShell`, `FileSystem`,
+- **`winframe_system`** — 8 системных инструментов (`PowerShell`, `FileSystem`,
   `Registry`, `Process`, `Clipboard`, `Notification`, `Scrape`,
   `ControlStatus`) из Windows-MCP 0.9.1 с тем же гейтом по HUD/паузе.
 - `Ctrl+Alt+K` — пауза/продолжить (или открыть после закрытия), `Ctrl+Alt+Q` —

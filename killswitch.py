@@ -5,7 +5,7 @@ the MCP server connected so agents can still call it (and get a clear refusal)
 until the user reopens access with Ctrl+Alt+K or the tray icon.
 
 The state lives in a small JSON file so it survives restarts and is seen by all
-Claude sessions. One server instance owns the hotkeys and tray icon; the others
+agent sessions. One server instance owns the hotkeys and tray icon; the others
 retry every few seconds so control passes on if the owner exits.
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-STATE_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "windows-control"
+STATE_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "winframe"
 STATE_PATH = STATE_DIR / "control-state.json"
 
 
@@ -134,10 +134,10 @@ def _controller_loop(state: ControlState, on_change) -> None:
 
     def tip(key: str) -> str:
         if key == "closed":
-            return "Claude control: CLOSED (Ctrl+Alt+K to reopen)"
+            return "WinFrame control: CLOSED (Ctrl+Alt+K to reopen)"
         if key == "paused":
-            return "Claude control: PAUSED (Ctrl+Alt+K resume, Ctrl+Alt+Q close)"
-        return "Claude control: ACTIVE (Ctrl+Alt+K pause, Ctrl+Alt+Q close)"
+            return "WinFrame control: PAUSED (Ctrl+Alt+K resume, Ctrl+Alt+Q close)"
+        return "WinFrame control: ACTIVE (Ctrl+Alt+K pause, Ctrl+Alt+Q close)"
 
     def refresh_icon(force: bool = False):
         if not ctx["owner"]:
@@ -223,10 +223,10 @@ def _controller_loop(state: ControlState, on_change) -> None:
 
     wc = win32gui.WNDCLASS()
     wc.hInstance = win32api.GetModuleHandle(None)
-    wc.lpszClassName = f"WinCtlKillSwitch{os.getpid()}"
+    wc.lpszClassName = f"WinFrameKillSwitch{os.getpid()}"
     wc.lpfnWndProc = wndproc
     win32gui.RegisterClass(wc)
-    ctx["hwnd"] = win32gui.CreateWindow(wc.lpszClassName, "windows-control kill switch",
+    ctx["hwnd"] = win32gui.CreateWindow(wc.lpszClassName, "WinFrame kill switch",
                                         0, 0, 0, 0, 0, 0, 0, wc.hInstance, None)
     if not try_own():
         set_timer(RETRY_MS)

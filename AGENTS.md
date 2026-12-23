@@ -18,7 +18,7 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 
 ## Runtime rules for agents using the MCP
 
-- Every `windows_control` and `windows_mcp` tool refuses while the HUD is not
+- Every `winframe` and `winframe_system` tool refuses while the HUD is not
   visible or control is paused. Do not try to work around that via shell.
 - Prefer `batch` for repetitive UI sequences and one verification screenshot
   afterwards; prefer `screenshot(window=...)` / `region=...` for checks.
