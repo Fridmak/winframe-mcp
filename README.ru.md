@@ -1,4 +1,4 @@
-# windows-control-mcp (RU)
+# WinFrame MCP (RU)
 
 Windows MCP для управления рабочим столом агентами: форк MIT-проекта
 [`vantixia/windows-control-mcp`](https://github.com/vantixia/windows-control-mcp)
@@ -11,8 +11,8 @@ Windows MCP для управления рабочим столом агента
 выполни в PowerShell без интерактива:
 
 ```powershell
-$dir = "$env:USERPROFILE\.local\share\windows-control-mcp"
-git clone https://github.com/Fridmak/windows-control-mcp.git $dir
+$dir = "$env:USERPROFILE\.local\share\winframe-mcp"
+git clone https://github.com/Fridmak/winframe-mcp.git $dir
 powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
 ```
 
@@ -37,8 +37,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
 ## Установка
 
 ```powershell
-git clone https://github.com/Fridmak/windows-control-mcp.git "$env:USERPROFILE\.local\share\windows-control-mcp"
-cd "$env:USERPROFILE\.local\share\windows-control-mcp"
+git clone https://github.com/Fridmak/winframe-mcp.git "$env:USERPROFILE\.local\share\winframe-mcp"
+cd "$env:USERPROFILE\.local\share\winframe-mcp"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 

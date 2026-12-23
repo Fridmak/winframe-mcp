@@ -1,4 +1,4 @@
-# windows-control-mcp
+# WinFrame MCP
 
 A Windows desktop-control MCP for AI agents, built on the MIT-licensed
 [`vantixia/windows-control-mcp`](https://github.com/vantixia/windows-control-mcp)
@@ -11,8 +11,8 @@ When the user gives you this repository URL and says **"install this tool"** /
 **"установи этот утил"**, run from PowerShell (no interactive prompts):
 
 ```powershell
-$dir = "$env:USERPROFILE\.local\share\windows-control-mcp"
-git clone https://github.com/Fridmak/windows-control-mcp.git $dir
+$dir = "$env:USERPROFILE\.local\share\winframe-mcp"
+git clone https://github.com/Fridmak/winframe-mcp.git $dir
 powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
 ```
 
@@ -54,8 +54,8 @@ Safety / control model:
 ## Manual install / options
 
 ```powershell
-git clone https://github.com/Fridmak/windows-control-mcp.git "$env:USERPROFILE\.local\share\windows-control-mcp"
-cd "$env:USERPROFILE\.local\share\windows-control-mcp"
+git clone https://github.com/Fridmak/winframe-mcp.git "$env:USERPROFILE\.local\share\winframe-mcp"
+cd "$env:USERPROFILE\.local\share\winframe-mcp"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 

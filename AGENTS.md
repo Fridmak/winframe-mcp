@@ -6,7 +6,7 @@ This repository is an installable Windows MCP package, not a library to embed.
 
 When the user says "установи этот утил: <this repo URL>" or "install this tool":
 
-1. Clone to `$env:USERPROFILE\.local\share\windows-control-mcp` (or any folder).
+1. Clone to `$env:USERPROFILE\.local\share\winframe-mcp` (or any folder).
 2. Run `powershell -NoProfile -ExecutionPolicy Bypass -File "<clone>\install.ps1"`.
 3. Do not mock or bypass the installer; report any prerequisite/error verbatim.
 4. Restart OpenCode after install, then tell the user:

@@ -1,4 +1,4 @@
-# Installs windows-control-mcp + the pinned patched Windows-MCP and registers
+# Installs WinFrame MCP + the pinned patched Windows-MCP and registers
 # both MCP servers in the global OpenCode config. Windows 10/11, PowerShell 5.1+.
 param(
     [switch]$SkipTests,
@@ -32,7 +32,7 @@ if (-not (Test-Path $Py)) {
     Write-Host "[1/5] Reusing existing virtual environment."
 }
 
-Write-Host "[2/5] Installing windows-control-mcp dependencies..."
+Write-Host "[2/5] Installing WinFrame MCP dependencies..."
 & $Uv pip install --python $Py -r (Join-Path $RepoRoot "requirements.txt")
 if ($LASTEXITCODE -ne 0) { throw "dependency installation failed" }
 if (-not $SkipTests) {
