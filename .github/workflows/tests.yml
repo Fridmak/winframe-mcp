@@ -1,0 +1,20 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          uv venv --python 3.14 .venv
+          uv pip install --python .venv\Scripts\python.exe -r requirements.txt -r requirements-dev.txt
+      - name: Run tests
+        shell: pwsh
+        run: .venv\Scripts\python.exe -m pytest -q tests

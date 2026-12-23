@@ -1,0 +1,113 @@
+# windows-control-mcp
+
+A Windows desktop-control MCP for AI agents, built on the MIT-licensed
+[`vantixia/windows-control-mcp`](https://github.com/vantixia/windows-control-mcp)
+with a mandatory on-screen HUD, pause/close hotkeys, lightweight input layer,
+batch tool and a patched `Windows-MCP` companion for system tasks.
+
+## For AI agents: install this tool
+
+When the user gives you this repository URL and says **"install this tool"** /
+**"установи этот утил"**, run from PowerShell (no interactive prompts):
+
+```powershell
+$dir = "$env:USERPROFILE\.local\share\windows-control-mcp"
+git clone https://github.com/Fridmak/windows-control-mcp.git $dir
+powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
+```
+
+Then restart OpenCode (or the MCP client) so the two servers reconnect.
+`install.ps1` prints the exact next steps. Do not skip or edit the install script;
+if it fails, report the error. Prerequisite: [`uv`](https://docs.astral.sh/uv/)
+on `PATH` (or installed with `irm https://astral.sh/uv/install.ps1 | iex`).
+
+After install the HUD panel is always visible while the control server runs.
+If it shows **ПАУЗА**, the user must press `Ctrl+Alt+K` (or click «Продолжить»).
+
+## What it provides
+
+Two local MCP servers:
+
+- **`windows_control`** (26 tools): Windows desktop GUI control — screen
+  screenshots (native 1:1 by default), mouse/keyboard (background window
+  messages/UIA first, brief real-cursor fallback), UI Automation find/click,
+  windows/programs, virtual AI cursor, edge glow + task HUD, `batch` for up to
+  50 sequential actions in one call, clipboard-free Unicode input, and a hard
+  gate: **every tool refuses while the HUD is not visible or control is paused**.
+- **`windows_mcp`** (8 system tools, patched Windows-MCP 0.9.1): `PowerShell`,
+  `FileSystem`, `Registry`, `Process`, `Clipboard`, `Notification`, `Scrape`,
+  `ControlStatus`. Built-in Windows-MCP desktop control and GUI tools are
+  disabled; all system tools are gated on the same HUD + active state.
+
+Safety / control model:
+
+- `Ctrl+Alt+K` or the HUD button: pause/resume. While paused both MCP servers
+  refuse tool calls.
+- `Ctrl+Alt+Q` or «Закрыть доступ»: latch paused, remove the HUD, exit the
+  `windows_control` server. Windows-MCP then refuses everything with `LOCKED`
+  too. Restart OpenCode to bring the servers back (they start paused).
+- HUD and edge glow are excluded from agent screenshots (`WDA_EXCLUDEFROMCAPTURE`).
+- The agent's virtual cursor never moves the user's pointer.
+- Memory-friendly: heavy `opencv`/`numpy` template matching runs in a short-lived
+  helper process; `uiautomation`/`mss` load lazily; logs rotate at 256 KB.
+
+## Manual install / options
+
+```powershell
+git clone https://github.com/Fridmak/windows-control-mcp.git "$env:USERPROFILE\.local\share\windows-control-mcp"
+cd "$env:USERPROFILE\.local\share\windows-control-mcp"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`install.ps1` options: `-SkipTests`, `-NoOpenCodeConfig`, `-NoReinstallSystemMcp`.
+
+It performs:
+
+1. creates `.venv` with Python 3.14 via `uv` and installs `requirements.txt`;
+2. installs `windows-mcp==0.9.1` with `uv tool install` and applies
+   `install/apply_windows_mcp_patch.py` (HUD gate, PATH executable resolution,
+   updated tool instructions, `~/.windows-mcp/config.toml`);
+3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
+   `.bak-mcp-install`; existing keys are preserved);
+4. runs the test suite (84 tests).
+
+## Requirements
+
+- Windows 10/11 x64, PowerShell 5.1+
+- [`uv`](https://docs.astral.sh/uv/)
+- Internet access during install (Python packages and Windows-MCP 0.9.1)
+- No administrator rights needed for the default per-user install.
+
+## Updating / maintaining patches
+
+`windows_control` is this repository's own code. `Windows-MCP` is an external
+package: its patches live in `install/windows_mcp_patches/` and are applied by
+`install/apply_windows_mcp_patch.py`; an external `uv tool upgrade` overwrites
+them, so rerun the patch script after upgrading (version is pinned to 0.9.1).
+
+State files live in `%LOCALAPPDATA%\windows-control`:
+`control-state.json`, `hud.json`, `activity.json`, `hud-pos.json` and tray icons.
+`actions.log` in the repo directory is rotated automatically.
+
+## Limitations
+
+- UAC/secure desktop, elevated windows, anti-cheat/kernel-protected apps and DRM
+  are not bypassed.
+- `downloads/installs` via GUI actions require user approval through
+  `privileged_action`; system tools respect the same HUD/pause gate.
+- `close_program` / `window_action close` refuse host-capable names unless a
+  specific non-protected window/PID is targeted; `claude.exe` and system
+  processes are always protected.
+- Native screenshots are 1:1 with screen pixels by default; pass `max_width` to
+  shrink (then use `coords="screenshot"` or scale by the note).
+
+## Development
+
+```powershell
+uv venv --python 3.14 .venv
+uv pip install --python .venv\Scripts\python.exe -r requirements.txt -r requirements-dev.txt
+.venv\Scripts\python.exe -m pytest -q tests
+```
+
+MIT License. Original base: Copyright (c) 2026 dreamer1eh and vantixia.
+Companion `Windows-MCP` is MIT by CursorTouch.

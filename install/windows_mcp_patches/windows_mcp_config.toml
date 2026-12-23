@@ -1,0 +1,27 @@
+[server]
+transport = "stdio"
+language = "auto"
+
+[control]
+enabled = false
+policy = "relaxed"
+idle_timeout_seconds = 1.5
+consent_countdown_seconds = 0
+
+[tools]
+exclude = [
+  "App",
+  "Click",
+  "ControlStatus",
+  "DisplayInventory",
+  "Move",
+  "MultiEdit",
+  "MultiSelect",
+  "Screenshot",
+  "Scroll",
+  "Shortcut",
+  "Snapshot",
+  "Type",
+  "Wait",
+  "WaitFor",
+]
