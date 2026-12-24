@@ -1,15 +1,31 @@
-"""Merge winframe + winframe_system into the user's global OpenCode config."""
+"""Merge winframe + winframe_system into OpenCode config and install the skill."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import time
 from pathlib import Path
 
 
 def default_config() -> Path:
     return Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".config" / "opencode" / "opencode.json"
+
+
+def install_skill(config_path: Path) -> Path | None:
+    """Copy the bundled winframe OpenCode skill beside the config, returning its path.
+
+    Returns None when the repository skill file is absent. Overwrites an older
+    installed copy atomically so reinstalling updates the agent instructions.
+    """
+    source = Path(__file__).resolve().parent.parent / "skills" / "winframe" / "SKILL.md"
+    if not source.is_file():
+        return None
+    target = config_path.parent / "skills" / "winframe" / "SKILL.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + f".tmp-{os.getpid()}")
+    tmp.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    os.replace(tmp, target)
+    return target
 
 
 def main() -> int:
@@ -66,6 +82,9 @@ def main() -> int:
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     print(f"Registered winframe and winframe_system in {path}")
+    skill = install_skill(path)
+    if skill is not None:
+        print(f"Installed winframe skill in {skill}")
     return 0
 
 

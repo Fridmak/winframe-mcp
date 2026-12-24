@@ -274,16 +274,28 @@ VOICE (optional local speech):
     and microphone input is enabled. It continuously captures the user's speech,
     transcribes it on-device with Hex, and queues each utterance in the shared
     voice inbox even while you are busy or not calling a voice tool.
+  * In live voice dialogue use `voice_turn(say="...", timeout_seconds=15)` as
+    the single tool for one conversational turn: it first returns any
+    unconsumed queued speech from the last 20 s (merged) or waits for a live
+    in-progress utterance WITHOUT speaking `say`, so an interruption heard while
+    you were thinking gets answered instead of talking over the user. Otherwise
+    it speaks `say` through SAPI (omit `say` to only listen) and waits for the
+    user's next complete utterance, counting speech captured during TTS and
+    barge-in. It returns as soon as the utterance ends. Use timeout_seconds
+    8-15 (default 15; allowed 3-120) and avoid 30 s waits; `NO_SPEECH` means
+    the user stayed silent for the timeout. Do not chain voice_say +
+    voice_listen in dialogue when voice_turn fits.
   * `voice_inbox(timeout_seconds=0, consume=True)` returns queued utterances as
     JSON: {"messages": [{"text": ..., "age_seconds": ..., "said_at": ...}],
-    "microphone_muted": bool}. Call `voice_inbox()` at the start of every turn in
-    voice mode, between long task steps, and before telling the user you are
-    finished; handle queued user speech before continuing. `voice_listen` waits
-    for a NEW utterance after the call starts (older queued messages are left for
-    voice_inbox; pass include_queued=True only if you intentionally want the
-    oldest queued item); `voice_ask` speaks a question then waits for a fresh
-    reply; `voice_say` only speaks; `voice_status` reports
-    Hex/model/microphone/daemon/inbox diagnostics.
+    "live": {"text": ..., "age_seconds": ..., "said_at": ...} or null,
+    "microphone_muted": bool}. Call it between long desktop task steps, to peek,
+    or to drain older entries; handle queued user speech before continuing.
+    `voice_listen` waits for a NEW utterance after the call starts (older queued
+    messages are left for voice_inbox; pass include_queued=True only if you
+    intentionally want the oldest queued item); `voice_ask` is the older
+    speak-question-then-listen wrapper; `voice_say` only speaks one-way
+    announcements; `voice_status` reports Hex/model/microphone/daemon/inbox
+    diagnostics.
   * Every USER_SAID result includes `TIMING: age_seconds=..., said_at=...` (and
     voice_inbox includes the same fields per message). Check age_seconds: a
     message older than a few seconds is queued speech from earlier, not an
@@ -304,21 +316,24 @@ VOICE (optional local speech):
   * The user can mute ONLY the microphone with the HUD microphone button or
     Ctrl+Alt+M without pausing control. That mute is controlled only by the
     user: never try to unmute it yourself. While muted the background listener
-    stops, and voice_listen/voice_ask return `MIC_MUTED: ...` when nothing was
-    queued. Speech captured before the mute is still transcribed and queued:
-    queued messages are returned by voice_inbox and voice_listen even while
-    muted. Do not retry listening; continue working or wait for the user.
-  * Barge-in: while voice_say/voice_ask is playing, about 2 s of meaningful
-    user speech stops playback automatically. voice_ask then waits for and
-    returns the interrupting speech as `USER_SAID: ...`; voice_say returns
-    `VOICE_INTERRUPTED: ...`, so call voice_inbox/voice_listen to read what the
-    user said and respond to it. The user can also stop speech immediately with
-    the HUD "Прервать речь" button or Ctrl+Alt+S.
+    stops, and voice_listen/voice_ask/voice_turn return `MIC_MUTED: ...` when
+    nothing was queued (voice_turn still returns recent unconsumed speech from
+    the last 20 s first). Speech captured before the mute is still transcribed
+    and queued: queued messages are returned by voice_inbox and voice_listen
+    even while muted. Do not retry listening; continue working or wait for the
+    user.
+  * Barge-in: while voice_say/voice_ask/voice_turn is playing, about 2 s of
+    meaningful user speech stops playback automatically. voice_ask/voice_turn
+    then wait for and return the interrupting speech as `USER_SAID: ...`;
+    voice_say returns `VOICE_INTERRUPTED: ...`, so call voice_inbox,
+    voice_listen or voice_turn to read what the user said and respond to it.
+    The user can also stop speech immediately with the HUD "Прервать речь"
+    button or Ctrl+Alt+S.
   * The HUD "Медленнее"/"Быстрее" buttons adjust the user's persisted speech
     rate (-10..10, default 0 = normal); the current value is shown on the HUD
-    and in voice_status.voice_say/voice_ask use that setting when `rate` is
-    omitted; do not override it unless the user explicitly asks to speak faster
-    or slower for this call.
+    and in voice_status.tts_rate. voice_say/voice_ask/voice_turn use that
+    setting when `rate` is omitted; do not override it unless the user
+    explicitly asks to speak faster or slower for this call.
 """
 
 mcp = MCPServer("winframe", instructions=INSTRUCTIONS, version="1.0.0")
@@ -1528,6 +1543,7 @@ _VOICE_TOOLS = voice_tools.register_voice_tools(
 voice_say = _VOICE_TOOLS["voice_say"]
 voice_listen = _VOICE_TOOLS["voice_listen"]
 voice_inbox = _VOICE_TOOLS["voice_inbox"]
+voice_turn = _VOICE_TOOLS["voice_turn"]
 voice_ask = _VOICE_TOOLS["voice_ask"]
 voice_status = _VOICE_TOOLS["voice_status"]
 

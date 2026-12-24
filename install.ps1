@@ -49,7 +49,7 @@ $SitePackages = Join-Path $env:APPDATA "uv\tools\windows-mcp\Lib\site-packages"
 & $Py (Join-Path $RepoRoot "install\apply_windows_mcp_patch.py") --site-packages $SitePackages
 if ($LASTEXITCODE -ne 0) { throw "Windows-MCP patch failed" }
 
-Write-Host "[4/5] Registering MCP servers..."
+Write-Host "[4/5] Registering MCP servers and installing skill..."
 if (-not $NoOpenCodeConfig) {
     $WmExe = Join-Path $env:APPDATA "uv\tools\windows-mcp\Scripts\windows-mcp.exe"
     & $Py (Join-Path $RepoRoot "install\register_opencode.py") `
@@ -80,7 +80,7 @@ if (-not $HexCmd) {
 if ($HexCmd) {
     $HexPath = $HexCmd.Source
     if (-not $HexPath) { $HexPath = $HexCmd.FullName }
-    Write-Host "Voice: Hex detected at $HexPath; voice_say uses Windows SAPI, voice_listen/voice_ask use Hex (local model)."
+    Write-Host "Voice: Hex detected at $HexPath; voice_say uses Windows SAPI, voice_turn/voice_listen/voice_ask use Hex (local model)."
 } else {
-    Write-Host "Voice: Hex not found; voice_say still works with Windows SAPI. Install Hex from https://anoma.ly/hex/windows for voice_listen/voice_ask."
+    Write-Host "Voice: Hex not found; voice_say still works with Windows SAPI. Install Hex from https://anoma.ly/hex/windows for voice_turn/voice_listen/voice_ask."
 }

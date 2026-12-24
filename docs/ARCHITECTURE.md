@@ -2,7 +2,7 @@
 
 ## Components
 
-- `server.py` — MCP server `winframe` (32 tools): desktop GUI control,
+- `server.py` — MCP server `winframe` (33 tools): desktop GUI control,
   helper overlays and session lifecycle wiring. Loads lazily `uiautomation`,
   `mss`, and runs OpenCV/NumPy template matching in a short-lived subprocess
   (`find_on_screen`). All tools except read-only `control_status` and
@@ -71,12 +71,22 @@
   - `voice.py` — thin facade and CLI dispatcher: `inbox`/`listen_message`/
     `status`/`cleanup_startup`, CLI modes `--tts-worker`, `--tts-voices`,
     `--daemon`.
-  - `voice_tools.py` — MCP voice tool registration (`voice_say`, `voice_listen`,
-    `voice_inbox`, `voice_ask`, `voice_status`), timing metadata and error
-    mapping, using callbacks for gate/audit/HUD visibility.
+  - `voice_tools.py` — MCP voice tool registration (`voice_turn`, `voice_say`,
+    `voice_listen`, `voice_inbox`, `voice_ask`, `voice_status`), timing
+    metadata, recent-turn queue merging, timeout validation and error mapping,
+    using callbacks for gate/audit/HUD visibility. `voice_turn` is the preferred
+    one-call dialogue tool: it returns recent unconsumed speech (20 s window,
+    merged) or waits while a live partial is active without speaking `say`,
+    otherwise speaks optional `say` and waits for the next complete utterance
+    using a 15 s default timeout (8-15 s recommended in dialogue).
 - `safety.py`, `resources.py`, `routing.py` — download/install command filter,
   process-kill safety, launch resource limits, message routing tables.
-- `install/` — installer helper scripts and pinned Windows-MCP 0.9.1 patches.
+- `install/` — installer helper scripts, the pinned Windows-MCP 0.9.1 patches,
+  and `register_opencode.py`, which also copies the bundled skill
+  `skills/winframe/SKILL.md` to `~/.config/opencode/skills/winframe/SKILL.md`.
+- `skills/winframe/SKILL.md` — OpenCode agent skill for WinFrame desktop and
+  live voice-dialogue workflows (HUD/control rules, `voice_turn` usage,
+  timeout guidance and stopping conditions).
 - Windows-MCP (separate MIT package, `windows-mcp==0.9.1`) supplies system
   tools and is gated by `install/windows_mcp_patches/_panel_gate.py` (visible
   `WinFrameHud` window + unpaused `control-state.json`).
@@ -163,19 +173,26 @@ workspace's active recording untouched.
    Final transcription prefers the running Hex local API with CLI fallback.
    `voice_listen` defaults to speech captured after the call, so stale queue
    entries are not returned as fresh replies; `voice_ask` waits only for speech
-   captured after its question started (including speech during TTS). MCP is
-   pull-based, so speech is handled when the agent calls
-   `voice_inbox`/`voice_listen` (MCP cannot interrupt the model mid-turn for
-   text generation, only stop its TTS). No audio or transcript leaves the PC.
+   captured after its question started (including speech during TTS).
+   `voice_turn` is the preferred dialogue turn: it first consumes unconsumed
+   inbox messages from the last 20 s (merged, even while muted) or waits for a
+   live partial without speaking `say`, otherwise speaks optional `say` and
+   waits for fresh speech from the turn start (barge-in and speech during TTS
+   count). MCP is pull-based, so speech is handled when the agent calls
+   `voice_turn`/`voice_inbox`/`voice_listen` (MCP cannot interrupt the model
+   mid-turn for text generation, only stop its TTS). No audio or transcript
+   leaves the PC.
 8. Microphone mute (`Ctrl+Alt+M` / HUD button) is independent of pause/close:
    it closes the microphone within one ~50 ms block and stops the listener, but
    speech captured before the mute is still transcribed and queued
    (`voice_audio.record_wav` / `voice_daemon.barge_in_monitor` flush frames and
    `voice_daemon.transcribe_job` ignores mute for already captured audio; only
-   pause/close/HUD loss cancel it). `voice_inbox`/`voice_listen` return that
-   speech even while muted; `voice_listen`/`voice_ask` raise `MIC_MUTED` only
-   when nothing queued or captured arrives within a short flush grace. Desktop
-   tools, `voice_say` and queued messages remain available; agents cannot unmute.
+   pause/close/HUD loss cancel it). `voice_inbox`/`voice_listen`/`voice_turn`
+   return that speech even while muted; `voice_listen`/`voice_ask` raise
+   `MIC_MUTED` only when nothing queued or captured arrives within a short
+   flush grace, and `voice_turn` only when it has no recent unconsumed speech.
+   Desktop tools, `voice_say` and queued messages remain available; agents
+   cannot unmute.
    Short fragments heard while TTS plays stay in `TENTATIVE_CAPTURES` for 10 s
    and are flushed on mute. `voice_tts.speak` uses persisted `RateState` when
    `rate` is None; an explicit rate overrides once.
@@ -192,7 +209,9 @@ shorter than that do not split speech, override with
 `WINFRAME_VOICE_SILENCE_SECONDS`) + Hex local transcription (~0.5-0.8 s
 measured through the running Hex app's local API, with `hex transcribe` CLI
 fallback ~0.67-0.87 s) + 0.05 s inbox polling (+0.25 s cooldown before
-`voice_ask` listens). While the user is still speaking, live partials refresh
+`voice_turn`/`voice_ask` listens). `voice_turn` returns pending speech from the
+last 20 s immediately without a cooldown, so interruptions heard while the
+agent was thinking do not add latency. While the user is still speaking, live partials refresh
 roughly once per second (`PARTIAL_INTERVAL_SECONDS`) in a single background
 slot, so no extra model work piles up if inference is slower. Longer perceived
 delays (age_seconds in the tens of seconds) came from the agent not polling

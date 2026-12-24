@@ -29,7 +29,7 @@ If it shows **ПАУЗА**, the user must press `Ctrl+Alt+K` (or click «Про�
 
 Two local MCP servers:
 
-- **`winframe`** (32 tools): Windows desktop GUI control — screen
+- **`winframe`** (33 tools): Windows desktop GUI control — screen
   screenshots (native 1:1 by default), mouse/keyboard (background window
   messages/UIA first, brief real-cursor fallback), UI Automation find/click,
   windows/programs, virtual AI cursor, edge glow + task HUD, `batch` for up to
@@ -48,29 +48,36 @@ Two local MCP servers:
   While the user is still speaking,
   a best-effort live partial transcript is refreshed about once per second:
   the HUD shows `Слушаю: …`, and `voice_inbox` returns it in the non-consuming
-  `live` field. `voice_inbox` returns queued transcripts with `age_seconds` and
-  `said_at`; `voice_listen` waits for and consumes NEW speech captured after
-  the call (older queued items stay for `voice_inbox`; `include_queued=True`
-  returns the oldest queued item); `voice_ask` speaks a question then waits for
-  a fresh reply (speech captured while the question is still playing counts);
-  every `USER_SAID` result includes `TIMING: age_seconds=..., said_at=...` so
-  stale queued speech is not mistaken for a fresh answer; `voice_say` speaks
-  through Windows SAPI; `voice_status` reports
-  Hex/model/microphone/daemon/inbox/rate readiness (read-only, works while paused).
+  `live` field. In live dialogue `voice_turn(say="...", timeout_seconds=15)` is
+  the preferred one-call turn: it first returns unconsumed speech from the last
+  20 s (merged) or waits while a live partial is active, without speaking
+  `say`; otherwise it speaks optional `say` and waits for the next complete
+  utterance, returning immediately when it ends. Use 8–15 s timeouts in
+  dialogue and avoid 30 s waits. `voice_inbox` returns queued transcripts with
+  `age_seconds` and `said_at`; `voice_listen` waits for and consumes NEW speech
+  captured after the call (older queued items stay for `voice_inbox`;
+  `include_queued=True` returns the oldest queued item); `voice_ask` is the
+  older speak-question-then-listen wrapper (speech captured while the question
+  is still playing counts); every `USER_SAID` result includes
+  `TIMING: age_seconds=..., said_at=...` so stale queued speech is not mistaken
+  for a fresh answer; `voice_say` speaks through Windows SAPI; `voice_status`
+  reports Hex/model/microphone/daemon/inbox/rate readiness (read-only, works
+  while paused).
   HUD «Медленнее»/«Быстрее» buttons adjust the persisted speech rate (-10..10,
   default 0 = normal), shown on the HUD and in `voice_status.tts_rate`;
-  `voice_say`/`voice_ask` use that setting when `rate` is omitted.
+  `voice_say`/`voice_ask`/`voice_turn` use that setting when `rate` is omitted.
   Audio stays on the PC and temporary WAVs are deleted. Pause, close, hidden
   HUD or microphone mute stops capture immediately; the HUD shows `Слушаю…` /
   `Говорю: …`. A separate HUD button and `Ctrl+Alt+M` toggle **only**
-  microphone input: when muted, `voice_listen` and `voice_ask` return
-  `MIC_MUTED: ...` while desktop control and `voice_say` keep working; speech
-  already captured before the mute is still transcribed and queued, so
-  `voice_inbox`/`voice_listen` return it after the mute, and only the user can
-  unmute.
-  Barge-in stops playback after about 2 s of meaningful user speech: `voice_ask`
-  returns the interrupting speech, `voice_say` returns `VOICE_INTERRUPTED`, and
-  the HUD «Прервать речь» button or `Ctrl+Alt+S` stops speech immediately.
+  microphone input: when muted, `voice_listen`, `voice_ask`, and `voice_turn`
+  (with no recent speech) return `MIC_MUTED: ...` while desktop control and
+  `voice_say` keep working; speech already captured before the mute is still
+  transcribed and queued, so `voice_inbox`/`voice_listen`/`voice_turn` return
+  it after the mute, and only the user can unmute.
+  Barge-in stops playback after about 2 s of meaningful user speech:
+  `voice_turn`/`voice_ask` return the interrupting speech, `voice_say` returns
+  `VOICE_INTERRUPTED`, and the HUD «Прервать речь» button or `Ctrl+Alt+S` stops
+  speech immediately.
   Short speech heard while TTS is playing is kept for 10 s; if the user presses
   microphone mute in that window, it is transcribed and queued too.
 - **`winframe_system`** (8 system tools, patched Windows-MCP 0.9.1): `PowerShell`,
@@ -126,8 +133,9 @@ It performs:
    `install/apply_windows_mcp_patch.py` (HUD gate, PATH executable resolution,
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
-   `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (158 tests).
+   `.bak-mcp-install`; existing keys are preserved) and copies the bundled
+   agent skill to `~/.config/opencode/skills/winframe/SKILL.md`;
+4. runs the test suite (166 tests).
 
 ## Requirements
 
@@ -138,9 +146,9 @@ It performs:
 - Optional voice input: [Hex for Windows](https://anoma.ly/hex/windows) installed
   with a local speech model. `install.ps1` does not install Hex or download
   models. `voice_say` needs only built-in Windows SAPI voices; the background
-  listener, `voice_inbox`, `voice_listen` and `voice_ask` need a working
-  `hex transcribe` (the running Hex app's local API is used first for speed;
-  the CLI is the fallback). By default the model and
+  listener, `voice_inbox`, `voice_listen`, `voice_turn` and `voice_ask` need a
+  working `hex transcribe` (the running Hex app's local API is used first for
+  speed; the CLI is the fallback). By default the model and
   language come from Hex's settings (`gigaam_v3` / `ru` when absent); override
   with `WINFRAME_VOICE_MODEL` / `WINFRAME_VOICE_LANGUAGE`, or point
   `WINFRAME_HEX` at `hex.com`. `WINFRAME_VOICE_SILENCE_SECONDS` tunes how long

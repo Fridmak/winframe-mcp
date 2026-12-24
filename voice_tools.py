@@ -13,6 +13,10 @@ import voice_errors
 import voice_store
 import voice_tts
 
+TURN_RECENT_SECONDS = 20.0
+TURN_DEFAULT_TIMEOUT_SECONDS = 15.0
+TURN_ECHO_COOLDOWN_SECONDS = 0.25
+
 
 @dataclass(frozen=True)
 class VoiceToolContext:
@@ -47,6 +51,29 @@ def _format_voice_message(message: dict, action: str, audit) -> str:
             f"TIMING: age_seconds={age:.1f}, said_at={said_at}")
 
 
+def _merge_recent_messages(messages: list[dict]) -> dict:
+    """Join consecutive unconsumed utterances into one turn message."""
+    if len(messages) == 1:
+        return messages[0]
+    texts = [str(item.get("text") or "").strip() for item in messages]
+    created_values = []
+    duration = 0.0
+    for item in messages:
+        try:
+            created_values.append(float(item.get("created_at") or 0))
+        except (TypeError, ValueError):
+            pass
+        try:
+            duration += float(item.get("duration") or 0)
+        except (TypeError, ValueError):
+            pass
+    return {
+        "text": " ".join(text for text in texts if text),
+        "created_at": max(created_values) if created_values else 0.0,
+        "duration": duration,
+    }
+
+
 def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callable]:
     """Define and register voice_say/listen/inbox/ask/status; return the callables."""
     audit = ctx.audit
@@ -57,8 +84,8 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         except voice_errors.VoiceInterrupted:
             audit("VOICE_INTERRUPTED", action=action)
             return ("VOICE_INTERRUPTED: the user started speaking, so playback stopped. "
-                    "Call voice_inbox or voice_listen to read what the user said, then "
-                    "respond to it.")
+                    "Call voice_turn, voice_inbox or voice_listen to read what the user "
+                    "said, then respond to it.")
         except voice_errors.MicMuted:
             audit("VOICE_MIC_MUTED", action=action)
             return ("MIC_MUTED: the user muted microphone input (HUD microphone button or "
@@ -105,6 +132,58 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         )
         return _format_voice_message(message, action, audit)
 
+    def pop_recent_turn_messages() -> list[dict]:
+        """Consume unprocessed dialogue speech from the recent turn window."""
+        cutoff = time.time() - TURN_RECENT_SECONDS
+        return voice_store.inbox_pop(consume=True, all_messages=True,
+                                     min_created_at=cutoff)
+
+    def finish_turn_speech(started_at: float, timeout_seconds: float) -> str:
+        """Wait for fresh speech and return it, or raise the usual voice errors."""
+        stop = ctx.stop_reason()
+        if stop:
+            raise voice_errors.VoiceAborted(stop)
+        time.sleep(TURN_ECHO_COOLDOWN_SECONDS)
+        stop = ctx.stop_reason()
+        if stop:
+            raise voice_errors.VoiceAborted(stop)
+        return listen_impl(timeout_seconds, min_created_at=started_at,
+                           action="turn")
+
+    def turn_impl(say_text: str = "",
+                  timeout_seconds: float = TURN_DEFAULT_TIMEOUT_SECONDS,
+                  voice_name: str = "", rate: int | None = None) -> str:
+        timeout = voice.validate_listen_timeout(timeout_seconds)
+        normalized = (say_text or "").strip()
+        recent = pop_recent_turn_messages()
+        if recent:
+            audit("VOICE_TURN", source="recent_queue", parts=len(recent),
+                  timeout_seconds=timeout, speak_skipped=bool(normalized))
+            return _format_voice_message(_merge_recent_messages(recent),
+                                         "turn", audit)
+        if control_state.MIC_STATE.is_muted():
+            raise voice_errors.MicMuted()
+        started_at = time.time()
+        if voice_store.read_live() is not None:
+            audit("VOICE_TURN", source="live_partial",
+                  timeout_seconds=timeout, speak_skipped=bool(normalized))
+            return listen_impl(timeout, min_created_at=started_at,
+                               action="turn")
+        if normalized:
+            try:
+                say_impl(normalized, voice_name, rate)
+            except voice_errors.VoiceInterrupted as exc:
+                audit("VOICE_INTERRUPTED", action="turn", source=exc.source)
+                if exc.source != "barge_in":
+                    raise
+                return listen_impl(timeout, min_created_at=started_at,
+                                   action="turn")
+            return finish_turn_speech(started_at, timeout)
+        audit("VOICE_TURN", source="listen_only",
+              timeout_seconds=timeout)
+        return listen_impl(timeout, min_created_at=started_at,
+                           action="turn")
+
     @mcp.tool()
     @guard
     def voice_say(text: str, voice: str = "", rate: int | None = None) -> str:
@@ -122,7 +201,8 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         "VOICE_ABORTED: ..." if the user pauses/closes access or hides the HUD
         during playback, or "error: ...". Audio stays local and does not change
         focus or clipboard. Works even while microphone input is muted. Prefer
-        voice_ask for spoken questions."""
+        voice_turn for spoken dialogue and questions; use voice_say for one-way
+        announcements."""
         return voice_call("say", lambda: say_impl(text, voice, rate))
 
     @mcp.tool()
@@ -143,7 +223,9 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         Returns "USER_SAID: <transcript>\\nTIMING: age_seconds=..., said_at=...",
         "NO_SPEECH: ..." on timeout, "VOICE_ABORTED: ..." if paused/closed/HUD
         hidden, "MIC_MUTED: ..." when muted with nothing queued/captured, or
-        "error: ...". Check age_seconds before treating speech as a fresh reply."""
+        "error: ...". Check age_seconds before treating speech as a fresh reply.
+        In live dialogue prefer voice_turn, which also returns recent unconsumed
+        speech before speaking."""
         since = None if include_queued else time.time()
         return voice_call("listen", lambda: listen_impl(timeout_seconds, since))
 
@@ -154,9 +236,12 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
 
         Call this at the start of a voice turn, between long task steps, and before
         ending your reply: the background listener captures and transcribes speech
-        even while you are busy or another tool is running. timeout_seconds (0..120,
-        default 0) optionally waits for at least one message. consume=True (default)
-        removes returned messages from the shared inbox; consume=False peeks.
+        even while you are busy or another tool is running. In live voice dialogue
+        prefer voice_turn, which automatically consumes recent unconsumed speech
+        before speaking; use voice_inbox to peek, to drain older entries, or
+        between steps of a long desktop task. timeout_seconds (0..120, default 0)
+        optionally waits for at least one message. consume=True (default) removes
+        returned messages from the shared inbox; consume=False peeks.
         Returns JSON {"messages": [{"text": ..., "age_seconds": ..., "said_at": ...}],
         "live": {"text": ..., "age_seconds": ..., "said_at": ...} or null,
         "microphone_muted": bool}; an empty list means no finished utterance yet;
@@ -188,11 +273,41 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
 
     @mcp.tool()
     @guard
+    def voice_turn(say: str = "",
+                   timeout_seconds: float = TURN_DEFAULT_TIMEOUT_SECONDS,
+                   voice: str = "", rate: int | None = None) -> str:
+        """Run one live voice-dialogue turn: answer pending speech or speak and listen.
+
+        Preferred tool for interactive voice dialogue: one call per turn, with
+        minimal idle waiting. Before speaking it returns any unconsumed user
+        speech from the last 20 s (merged into one transcript) or waits for the
+        current in-progress utterance, WITHOUT speaking `say`; this lets you
+        answer an interruption heard while you were thinking instead of talking
+        over the user. Otherwise it speaks `say` through Windows SAPI when
+        non-empty and waits for the user's next utterance, returning as soon as
+        the utterance completes; speech captured during TTS and barge-in
+        interruptions count as fresh. Empty `say` just listens.
+        say: optional line to speak, 0-1500 characters. timeout_seconds: wait for
+        the user's reply, 3..120 (default 15); use 8-15 in live dialogue and avoid
+        30 s waits. voice/rate are passed to SAPI when speaking (rate None uses
+        the user's persisted HUD speech-rate setting).
+        Returns "USER_SAID: <transcript>\\nTIMING: age_seconds=..., said_at=...",
+        "NO_SPEECH: ..." if the user stays silent for the timeout, "MIC_MUTED: ..."
+        when muted with no recent speech, "VOICE_ABORTED: ..." if paused/closed/HUD
+        hidden, "VOICE_INTERRUPTED: ..." if stopped manually/from the HUD, or
+        "error: ...". Local audio only; temporary WAVs are deleted."""
+        return voice_call("turn",
+                          lambda: turn_impl(say, timeout_seconds, voice, rate))
+
+    @mcp.tool()
+    @guard
     def voice_ask(text: str, timeout_seconds: float = 20.0,
                   voice: str = "", rate: int | None = None) -> str:
         """Speak a question aloud, then wait for the user's fresh spoken reply.
 
-        Convenience wrapper around voice_say + a short echo cooldown + voice_listen.
+        Older convenience wrapper around voice_say + a short echo cooldown +
+        voice_listen; prefer voice_turn for live dialogue (it also handles recent
+        queued speech and live partials before speaking).
         text: brief question (1-1500 chars), one question at a time. voice/rate are
         passed to SAPI (rate None uses the user's persisted HUD speech-rate setting);
         timeout_seconds (3..120, default 20) bounds waiting for the reply after the
@@ -249,6 +364,7 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         "voice_say": voice_say,
         "voice_listen": voice_listen,
         "voice_inbox": voice_inbox,
+        "voice_turn": voice_turn,
         "voice_ask": voice_ask,
         "voice_status": voice_status,
     }

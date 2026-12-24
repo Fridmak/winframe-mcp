@@ -941,6 +941,7 @@ def test_server_voice_tools_respect_pause_gate(server_env, monkeypatch):
     assert server.voice_say("Привет") == server.PAUSED_MSG
     assert server.voice_listen() == server.PAUSED_MSG
     assert server.voice_ask("Привет?") == server.PAUSED_MSG
+    assert server.voice_turn("Привет?") == server.PAUSED_MSG
 
 
 def test_server_voice_tools_success_paths(server_env, monkeypatch):
@@ -1007,6 +1008,127 @@ def test_server_voice_say_default_rate_is_user_setting(server_env, monkeypatch):
     monkeypatch.setattr(voice_tts, "speak", fake_speak)
     assert server.voice_say("Привет") == "SPOKEN: Привет"
     assert seen == [("Привет", None)]
+
+
+def test_server_voice_turn_returns_recent_queued_without_speaking(server_env, monkeypatch):
+    server, _ = server_env
+    spoken = []
+    monkeypatch.setattr(voice_tts, "speak", lambda *a, **k: spoken.append(1))
+    voice_store.inbox_add("первая часть", 1.0)
+    voice_store.inbox_add("вторая часть", 1.0)
+    with voice_store.inbox_lock():
+        messages = voice_store.inbox_read_unlocked()
+        messages.insert(0, {"id": "old", "text": "старое",
+                            "created_at": time.time() - 30.0, "duration": 0.5})
+        voice_store.inbox_write_unlocked(messages)
+    out = server.voice_turn(say="Не должно звучать", timeout_seconds=10)
+    assert out.startswith("USER_SAID: первая часть вторая часть\nTIMING: age_seconds=")
+    assert spoken == []
+    remaining = voice_store.inbox_pop(consume=True, all_messages=True)
+    assert [m["text"] for m in remaining] == ["старое"]
+
+
+def test_server_voice_turn_returns_recent_even_when_muted(server_env, monkeypatch):
+    server, _ = server_env
+    control_state.MIC_STATE.set_muted(True)
+    voice_store.inbox_add("сказал до выключения", 1.0)
+    monkeypatch.setattr(voice_tts, "speak", lambda *a, **k: pytest.fail("must not speak"))
+    out = server.voice_turn("Вопрос?")
+    assert out.startswith("USER_SAID: сказал до выключения\nTIMING: age_seconds=")
+
+
+def test_server_voice_turn_waits_while_live_partial_active(server_env, monkeypatch):
+    server, _ = server_env
+    voice_store.write_live("ещё говорю")
+    seen = {}
+
+    def fake_listen_message(timeout_seconds=20.0, stop_check=None, min_created_at=None):
+        seen.update(timeout_seconds=timeout_seconds, min_created_at=min_created_at)
+        return {"text": "договорил", "created_at": time.time(), "duration": 1.0}
+
+    monkeypatch.setattr(voice, "listen_message", fake_listen_message)
+    monkeypatch.setattr(voice_tts, "speak", lambda *a, **k: pytest.fail("must not speak"))
+    out = server.voice_turn(say="Не перебивай", timeout_seconds=12)
+    assert out.startswith("USER_SAID: договорил\nTIMING: age_seconds=")
+    assert seen["timeout_seconds"] == 12.0 and seen["min_created_at"] is not None
+
+
+def test_server_voice_turn_speaks_then_listens_within_turn_window(server_env, monkeypatch):
+    server, _ = server_env
+    calls = {}
+
+    def fake_speak(text, voice=None, rate=None, stop_check=None):
+        calls["say"] = (text, voice, rate)
+        calls["spoke_at"] = time.time()
+        assert stop_check() is None
+
+    def fake_listen_message(timeout_seconds=20.0, stop_check=None, min_created_at=None):
+        calls["listen"] = (timeout_seconds, min_created_at)
+        return {"text": "ответ", "created_at": time.time(), "duration": 1.0}
+
+    monkeypatch.setattr(voice_tts, "speak", fake_speak)
+    monkeypatch.setattr(voice, "listen_message", fake_listen_message)
+    monkeypatch.setattr(server.time, "sleep", lambda seconds: None)
+    out = server.voice_turn("Вопрос?", timeout_seconds=10, voice="Irina", rate=1)
+    assert out.startswith("USER_SAID: ответ\nTIMING: age_seconds=")
+    assert calls["say"] == ("Вопрос?", "Irina", 1)
+    assert calls["listen"][0] == 10.0
+    assert calls["listen"][1] <= calls["spoke_at"]
+
+
+def test_server_voice_turn_listen_only_skips_speech(server_env, monkeypatch):
+    server, _ = server_env
+    monkeypatch.setattr(voice_tts, "speak", lambda *a, **k: pytest.fail("must not speak"))
+    monkeypatch.setattr(
+        voice, "listen_message",
+        lambda timeout_seconds=20.0, stop_check=None, min_created_at=None: {
+            "text": "слушаю", "created_at": time.time(), "duration": 0.5})
+    out = server.voice_turn(timeout_seconds=5)
+    assert out.startswith("USER_SAID: слушаю\nTIMING: age_seconds=")
+
+
+def test_server_voice_turn_validates_timeout_before_speaking(server_env, monkeypatch):
+    server, _ = server_env
+    spoken = []
+    monkeypatch.setattr(voice_tts, "speak", lambda *a, **k: spoken.append(1))
+    out = server.voice_turn("Вопрос?", timeout_seconds=1)
+    assert out.startswith("error: timeout_seconds")
+    assert spoken == []
+    control_state.MIC_STATE.set_muted(True)
+    out = server.voice_turn("Вопрос?", timeout_seconds=10)
+    assert out.startswith("MIC_MUTED:")
+
+
+def test_server_voice_turn_returns_interrupting_speech(server_env, monkeypatch):
+    server, _ = server_env
+
+    def interrupted(*a, **k):
+        raise voice_errors.VoiceInterrupted()
+
+    calls = []
+
+    def fake_listen_message(timeout_seconds=20.0, stop_check=None, min_created_at=None):
+        calls.append((timeout_seconds, min_created_at))
+        return {"text": "подожди", "created_at": time.time(), "duration": 1.0}
+
+    monkeypatch.setattr(voice_tts, "speak", interrupted)
+    monkeypatch.setattr(voice, "listen_message", fake_listen_message)
+    out = server.voice_turn("Вопрос?", timeout_seconds=10)
+    assert out.startswith("USER_SAID: подожди\nTIMING: age_seconds=")
+    assert calls and calls[0][0] == 10.0 and calls[0][1] is not None
+
+
+def test_server_voice_turn_manual_stop_does_not_wait(server_env, monkeypatch):
+    server, _ = server_env
+
+    def interrupted(*a, **k):
+        raise voice_errors.VoiceInterrupted("speech was stopped by the user", source="manual")
+
+    monkeypatch.setattr(voice_tts, "speak", interrupted)
+    monkeypatch.setattr(voice, "listen_message",
+                        lambda *a, **k: pytest.fail("must not listen"))
+    out = server.voice_turn("Вопрос?")
+    assert out.startswith("VOICE_INTERRUPTED:")
 
 
 def test_server_voice_inbox_tool(server_env, monkeypatch):

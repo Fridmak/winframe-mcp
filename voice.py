@@ -124,6 +124,26 @@ def _wait_for_message(timeout_seconds: float, stop_check=None,
         time.sleep(0.05)
 
 
+def validate_listen_timeout(timeout_seconds: float) -> float:
+    """Validate a listen timeout in seconds and return it as a float (3..120).
+
+    Raises VoiceError when the value is not numeric, non-finite, or outside
+    MIN_LISTEN_SECONDS..MAX_LISTEN_SECONDS.
+    """
+    try:
+        timeout = float(timeout_seconds)
+    except (TypeError, ValueError) as exc:
+        raise voice_errors.VoiceError(
+            f"timeout_seconds must be a number from {MIN_LISTEN_SECONDS:g} "
+            f"to {MAX_LISTEN_SECONDS:g}") from exc
+    if (not math.isfinite(timeout)
+            or not MIN_LISTEN_SECONDS <= timeout <= MAX_LISTEN_SECONDS):
+        raise voice_errors.VoiceError(
+            f"timeout_seconds must be between {MIN_LISTEN_SECONDS:g} "
+            f"and {MAX_LISTEN_SECONDS:g}")
+    return timeout
+
+
 def listen_message(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=None,
                    min_created_at: float | None = None) -> dict:
     """Return the next captured utterance message dict from the background listener.
@@ -136,16 +156,7 @@ def listen_message(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=N
     queued or just-captured speech after a short flush grace, and VoiceError on
     invalid input.
     """
-    try:
-        timeout = float(timeout_seconds)
-    except (TypeError, ValueError) as exc:
-        raise voice_errors.VoiceError(
-            "timeout_seconds must be a number from 3 to 120") from exc
-    if (not math.isfinite(timeout)
-            or not MIN_LISTEN_SECONDS <= timeout <= MAX_LISTEN_SECONDS):
-        raise voice_errors.VoiceError(
-            f"timeout_seconds must be between {MIN_LISTEN_SECONDS:g} "
-            f"and {MAX_LISTEN_SECONDS:g}")
+    timeout = validate_listen_timeout(timeout_seconds)
     reason = winproc.stop_reason(stop_check)
     if reason:
         raise voice_errors.VoiceAborted(reason)

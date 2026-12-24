@@ -21,31 +21,38 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 
 - Every `winframe` and `winframe_system` tool refuses while the HUD is not
   visible or control is paused. Do not try to work around that via shell.
-- Voice tools (`voice_say`, `voice_listen`, `voice_ask`, `voice_inbox`) stay
-  behind the same HUD/pause/close gate and are local-only (Hex transcription +
-  Windows SAPI). A background listener queues speech while the microphone is
-  enabled; call `voice_inbox` at the start of a voice turn, between long task
-  steps, and before finishing, and handle queued messages before continuing.
+- Voice tools (`voice_turn`, `voice_say`, `voice_listen`, `voice_ask`,
+  `voice_inbox`) stay behind the same HUD/pause/close gate and are local-only
+  (Hex transcription + Windows SAPI). In live voice dialogue use
+  `voice_turn(say="...", timeout_seconds=15)` as the single call per turn: it
+  first returns unconsumed speech from the last 20 s (merged) or waits while a
+  live partial shows the user is still speaking, without speaking `say`;
+  otherwise it speaks optional `say` and waits for the next complete utterance.
+  Keep `timeout_seconds` 8-15 in dialogue and avoid 30 s waits. Use
+  `voice_inbox` between long desktop task steps, to peek, or to drain older
+  entries, and handle queued messages before continuing.
   Natural pauses up to ~1.6 s stay inside one utterance
   (`WINFRAME_VOICE_SILENCE_SECONDS` overrides it); while the user speaks,
   `voice_inbox.live` carries the fresh partial transcript. Keep spoken turns
-  short, ask one question per `voice_ask`, never speak
+  short, ask one question per turn, never speak
   secrets, and stop on `VOICE_ABORTED`. Check `age_seconds`/`said_at` in
   `voice_inbox` and in every `USER_SAID` result: old queued speech is not a
   fresh answer, and `voice_listen` by default ignores older queued items (use
   `include_queued=True` only when intentionally reading the queue).
   Barge-in stops TTS after ~2 s of user speech or via HUD «Прервать речь» /
-  `Ctrl+Alt+S`: `voice_ask` returns the interrupting speech; `VOICE_INTERRUPTED`
-  from `voice_say` means read it with `voice_inbox`/`voice_listen`.
+  `Ctrl+Alt+S`: `voice_turn`/`voice_ask` return the interrupting speech;
+  `VOICE_INTERRUPTED` from `voice_say` means read it with `voice_turn`,
+  `voice_inbox`, or `voice_listen`.
   Microphone mute is user-only (`Ctrl+Alt+M` / HUD button): it closes the mic
   immediately, but speech captured before the mute is still transcribed and
-  queued; read it with `voice_inbox`/`voice_listen` even while muted.
-  `MIC_MUTED` means nothing queued was captured; do not retry listening.
-  `voice_say` and desktop control still work. The HUD «Медленнее»/«Быстрее»
-  buttons set the user's persisted speech rate; omit `rate` to honor it and do
-  not override it unless the user explicitly asks for faster/slower speech.
-  Short speech during TTS is held for 10 s and queued if the user then mutes.
-  `voice_status` is read-only and works while paused for setup checks.
+  queued; read it with `voice_inbox`/`voice_listen` (or `voice_turn`'s recent
+  check) even while muted. `MIC_MUTED` means nothing queued was captured; do
+  not retry listening. `voice_say` and desktop control still work. The HUD
+  «Медленнее»/«Быстрее» buttons set the user's persisted speech rate; omit
+  `rate` to honor it and do not override it unless the user explicitly asks for
+  faster or slower speech. Short speech during TTS is held for 10 s and queued
+  if the user then mutes. `voice_status` is read-only and works while paused
+  for setup checks.
 - **Finishing:** call `release_control` when the desktop task is complete or
   before ending your reply when no more desktop tools are needed. It closes
   access, hides the HUD/glow/pointer and frees the screen. Only the user can
@@ -64,5 +71,8 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   short-lived SAPI worker for TTS; `sounddevice` is pinned in
   `requirements.txt`. Modules access runtime paths through `paths` and shared
   state through `control_state` rather than importing each other's globals.
+- The OpenCode skill for agents using this MCP lives in
+  `skills/winframe/SKILL.md`; `install/register_opencode.py` copies it to
+  `~/.config/opencode/skills/winframe/SKILL.md` during install.
 - Windows-MCP patches are version-pinned to 0.9.1 in
   `install/apply_windows_mcp_patch.py`; keep idempotency.
