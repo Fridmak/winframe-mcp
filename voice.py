@@ -9,6 +9,12 @@ immediately when the user pauses or closes access.
 Only one voice operation may own the audio devices at a time across all
 WinFrame server processes; a named mutex enforces that. Temporary WAV files
 live under the WinFrame state directory and are deleted in `finally`.
+
+A single background listener process (`--daemon`, guarded by a named mutex)
+continuously captures utterances while control is active, the HUD is visible
+and microphone input is not muted. Each utterance is transcribed locally with
+Hex and appended to `voice-inbox.json`; agents drain it with `inbox`/`listen`.
+The listener closes the microphone immediately on pause/close/HUD loss/mute.
 """
 from __future__ import annotations
 
@@ -32,21 +38,27 @@ from pathlib import Path
 import killswitch
 
 VOICE_STATE_PATH = killswitch.STATE_DIR / "voice.json"
+VOICE_INBOX_PATH = killswitch.STATE_DIR / "voice-inbox.json"
 TMP_DIR = killswitch.STATE_DIR / "voice-tmp"
 
 MAX_SPEAK_CHARS = 1500
 MIN_LISTEN_SECONDS = 3.0
 MAX_LISTEN_SECONDS = 120.0
-MIN_SILENCE_SECONDS = 0.4
-MAX_SILENCE_SECONDS = 5.0
+MAX_INBOX_WAIT_SECONDS = 120.0
 DEFAULT_LISTEN_SECONDS = 20.0
 DEFAULT_SILENCE_SECONDS = 1.2
 SAMPLE_RATE = 16000
 BLOCK_FRAMES = 800  # 50 ms at 16 kHz
 STATE_STALE_SECONDS = 180.0
 TRANSCRIBE_TIMEOUT_SECONDS = 60.0
+MAX_INBOX_MESSAGES = 20
+MAX_INBOX_TEXT = 8000
+MAX_DAEMON_TRANSCRIBERS = 4
+DAEMON_HIDDEN_EXIT_SECONDS = 180.0
 
 _AUDIO_MUTEX_NAME = "Local\\WinFrameVoiceAudio"
+_INBOX_MUTEX_NAME = "Local\\WinFrameVoiceInbox"
+_DAEMON_MUTEX_NAME = "Local\\WinFrameVoiceDaemon"
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
 _LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$")
 
@@ -176,7 +188,7 @@ def cleanup_temp(max_age_seconds: float = 3600.0) -> None:
 def cleanup_startup() -> None:
     """Remove abandoned voice markers and stale recordings without racing active audio."""
     try:
-        if not audio_lock_busy():
+        if not audio_lock_busy() and not daemon_running():
             clear_state()
     except Exception:
         pass
@@ -191,6 +203,340 @@ def _stop_reason(stop_check) -> str | None:
     except Exception:
         return "control state is unavailable"
     return str(reason) if reason else None
+
+
+# ------------------------------------------------------------------ voice inbox
+@contextlib.contextmanager
+def _inbox_lock():
+    """Hold the cross-process voice inbox mutex for a short read-modify-write."""
+    kernel32 = _kernel32()
+    deadline = time.monotonic() + 2.0
+    while True:
+        handle = kernel32.CreateMutexW(None, 0, _INBOX_MUTEX_NAME)
+        if not handle:
+            raise VoiceError("could not create the WinFrame voice inbox mutex")
+        if ctypes.get_last_error() != 183:
+            break
+        kernel32.CloseHandle(handle)
+        if time.monotonic() >= deadline:
+            raise VoiceError("voice inbox is busy; try again")
+        time.sleep(0.01)
+    try:
+        yield
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _inbox_read_unlocked() -> list[dict]:
+    try:
+        data = json.loads(VOICE_INBOX_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    raw = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    messages = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            created = float(item.get("created_at") or 0)
+        except (TypeError, ValueError):
+            continue
+        messages.append({
+            "id": str(item.get("id") or f"{int(created * 1_000_000)}"),
+            "text": text.strip()[:MAX_INBOX_TEXT],
+            "created_at": created,
+            "duration": float(item.get("duration") or 0),
+        })
+    return messages[-MAX_INBOX_MESSAGES:]
+
+
+def _inbox_write_unlocked(messages: list[dict]) -> None:
+    path = VOICE_INBOX_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+    tmp.write_text(json.dumps({"messages": messages}, ensure_ascii=False),
+                   encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _inbox_add(text: str, duration: float = 0.0) -> None:
+    """Append one background utterance to the shared inbox, keeping the newest 20."""
+    normalized = (text or "").strip()
+    if not normalized:
+        return
+    message = {
+        "id": f"{time.time_ns()}-{os.getpid()}",
+        "text": normalized[:MAX_INBOX_TEXT],
+        "created_at": time.time(),
+        "duration": round(max(0.0, float(duration)), 3),
+    }
+    with _inbox_lock():
+        messages = _inbox_read_unlocked()
+        messages.append(message)
+        if len(messages) > MAX_INBOX_MESSAGES:
+            messages = messages[-MAX_INBOX_MESSAGES:]
+        _inbox_write_unlocked(messages)
+
+
+def _inbox_pop(consume: bool = True, all_messages: bool = True,
+               min_created_at: float | None = None) -> list[dict]:
+    """Return matching inbox messages, oldest first, optionally removing them."""
+    with _inbox_lock():
+        messages = _inbox_read_unlocked()
+
+        def eligible(message: dict) -> bool:
+            if min_created_at is None:
+                return True
+            return float(message.get("created_at") or 0) >= min_created_at
+
+        if all_messages:
+            selected = [m for m in messages if eligible(m)]
+            if consume and selected:
+                _inbox_write_unlocked([m for m in messages if not eligible(m)])
+            return selected
+        for index, message in enumerate(messages):
+            if eligible(message):
+                if consume:
+                    _inbox_write_unlocked(messages[:index] + messages[index + 1:])
+                return [message]
+        return []
+
+
+def inbox_count() -> int:
+    """Return how many background transcriptions are waiting in the inbox."""
+    try:
+        with _inbox_lock():
+            return len(_inbox_read_unlocked())
+    except Exception:
+        return 0
+
+
+def inbox(timeout_seconds: float = 0.0, consume: bool = True,
+          stop_check=None) -> list[dict]:
+    """Return queued background transcripts, optionally waiting up to timeout_seconds.
+
+    Returns oldest messages first. With consume=True the returned messages are
+    removed from the shared inbox; consume=False leaves them for later. Waits at
+    most timeout_seconds (0..120, default 0) when the inbox is empty. Raises
+    VoiceAborted if stop_check reports pause/close/HUD loss while waiting;
+    returns immediately when the microphone is muted (queued items still return).
+    """
+    try:
+        timeout = float(timeout_seconds)
+    except (TypeError, ValueError) as exc:
+        raise VoiceError("timeout_seconds must be a number from 0 to 120") from exc
+    if not math.isfinite(timeout) or not 0.0 <= timeout <= MAX_INBOX_WAIT_SECONDS:
+        raise VoiceError(f"timeout_seconds must be between 0 and "
+                         f"{MAX_INBOX_WAIT_SECONDS:g}")
+    if timeout <= 0:
+        return _inbox_pop(consume=consume, all_messages=True)
+    deadline = time.monotonic() + timeout
+    while True:
+        messages = _inbox_pop(consume=consume, all_messages=True)
+        if messages:
+            return messages
+        if killswitch.MIC_STATE.is_muted():
+            return []
+        reason = _stop_reason(stop_check)
+        if reason:
+            raise VoiceAborted(reason)
+        if time.monotonic() >= deadline:
+            return []
+        time.sleep(0.08)
+
+
+# --------------------------------------------------------------- background daemon
+_DAEMON_TRANSCRIBE_SLOTS = threading.Semaphore(MAX_DAEMON_TRANSCRIBERS)
+_LAST_AMBIENT_HEARTBEAT = 0.0
+
+
+def _hud_visible() -> bool:
+    """True when any WinFrame HUD window is currently visible on screen."""
+    try:
+        import win32gui
+    except Exception:
+        return False
+    found = False
+
+    def callback(hwnd, _lparam):
+        nonlocal found
+        try:
+            if (win32gui.IsWindowVisible(hwnd)
+                    and win32gui.GetClassName(hwnd).startswith("WinFrameHud")):
+                found = True
+                return False
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumWindows(callback, None)
+    except Exception:
+        return False
+    return found
+
+
+def daemon_running() -> bool:
+    """Return whether the singleton background voice listener currently exists."""
+    kernel32 = _kernel32()
+    handle = kernel32.CreateMutexW(None, 0, _DAEMON_MUTEX_NAME)
+    if not handle:
+        return False
+    existed = ctypes.get_last_error() == 183
+    kernel32.CloseHandle(handle)
+    return existed
+
+
+def ensure_daemon() -> bool:
+    """Start the detached background listener if it is not already running."""
+    if daemon_running():
+        return True
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--daemon"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True,
+            creationflags=_create_no_window(),
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _daemon_control_reason() -> str | None:
+    if killswitch.MIC_STATE.is_muted():
+        return "microphone muted by the user"
+    if killswitch.STATE.is_closed():
+        return "access closed by the user"
+    if killswitch.STATE.is_paused():
+        return "paused by the user"
+    if not _hud_visible():
+        return "the HUD is not visible"
+    return None
+
+
+def _daemon_capture_stop_reason() -> str | None:
+    global _LAST_AMBIENT_HEARTBEAT
+    reason = _daemon_control_reason()
+    if reason:
+        return reason
+    if audio_lock_busy():
+        return "assistant is speaking"
+    now = time.monotonic()
+    if now - _LAST_AMBIENT_HEARTBEAT >= 30.0:
+        _LAST_AMBIENT_HEARTBEAT = now
+        state = read_state()
+        if state is None or state.get("mode") == "ambient":
+            _write_state("ambient")
+    return None
+
+
+def _clear_ambient_state() -> None:
+    state = read_state()
+    if state and state.get("mode") == "ambient":
+        clear_state()
+
+
+def _daemon_transcribe_job(wav_path: Path, started_at: float) -> None:
+    """Transcribe one captured utterance and append it to the inbox if still allowed."""
+    try:
+        if _daemon_control_reason():
+            return
+        model = resolve_model()
+        language = resolve_language()
+        text = _transcribe(str(wav_path), model, language,
+                           stop_check=_daemon_control_reason)
+        if not text.strip() or _daemon_control_reason():
+            return
+        _inbox_add(text, time.time() - started_at)
+    except (VoiceAborted, NoSpeech, VoiceError):
+        pass
+    except Exception:
+        pass
+    finally:
+        try:
+            wav_path.unlink()
+        except OSError:
+            pass
+        _DAEMON_TRANSCRIBE_SLOTS.release()
+
+
+def _daemon_loop() -> int:
+    """Continuously capture and queue utterances while control and mic are active."""
+    global _LAST_AMBIENT_HEARTBEAT
+    kernel32 = _kernel32()
+    handle = kernel32.CreateMutexW(None, 0, _DAEMON_MUTEX_NAME)
+    if not handle:
+        return 1
+    if ctypes.get_last_error() == 183:
+        kernel32.CloseHandle(handle)
+        return 0
+    hidden_since: float | None = None
+    try:
+        while True:
+            now = time.monotonic()
+            if _daemon_control_reason() or audio_lock_busy():
+                _clear_ambient_state()
+                if _hud_visible():
+                    hidden_since = None
+                else:
+                    if hidden_since is None:
+                        hidden_since = now
+                    elif now - hidden_since >= DAEMON_HIDDEN_EXIT_SECONDS:
+                        return 0
+                time.sleep(0.12)
+                continue
+            hidden_since = None
+            _write_state("ambient")
+            _LAST_AMBIENT_HEARTBEAT = time.monotonic()
+            try:
+                TMP_DIR.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix="voice-", suffix=".wav", dir=str(TMP_DIR))
+                os.close(fd)
+            except OSError:
+                time.sleep(0.5)
+                continue
+            wav_path = Path(tmp_name)
+            started_at = time.time()
+            try:
+                _record_wav(wav_path, 3600.0, DEFAULT_SILENCE_SECONDS,
+                            stop_check=_daemon_capture_stop_reason)
+            except (MicMuted, VoiceAborted, NoSpeech, VoiceError):
+                _clear_ambient_state()
+                try:
+                    wav_path.unlink()
+                except OSError:
+                    pass
+                if _daemon_control_reason() or audio_lock_busy():
+                    time.sleep(0.08)
+                continue
+            except Exception:
+                _clear_ambient_state()
+                try:
+                    wav_path.unlink()
+                except OSError:
+                    pass
+                time.sleep(0.3)
+                continue
+            _clear_ambient_state()
+            if not _DAEMON_TRANSCRIBE_SLOTS.acquire(blocking=False):
+                try:
+                    wav_path.unlink()
+                except OSError:
+                    pass
+                continue
+            threading.Thread(target=_daemon_transcribe_job,
+                             args=(wav_path, started_at),
+                             name="voice-transcribe", daemon=True).start()
+    finally:
+        _clear_ambient_state()
+        kernel32.CloseHandle(handle)
 
 
 def _hex_settings() -> dict:
@@ -611,17 +957,37 @@ def _record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
     _write_wav(path, captured, SAMPLE_RATE)
 
 
-def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS,
-           silence_seconds: float = DEFAULT_SILENCE_SECONDS,
-           language: str | None = None, model: str | None = None,
-           stop_check=None) -> str:
-    """Record one spoken answer from the default microphone and transcribe it locally.
+def _wait_for_message(timeout_seconds: float, stop_check=None,
+                      min_created_at: float | None = None) -> str | None:
+    """Wait for and consume one inbox message, or return None at the deadline."""
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        if killswitch.MIC_STATE.is_muted():
+            raise MicMuted()
+        reason = _stop_reason(stop_check)
+        if reason:
+            raise VoiceAborted(reason)
+        messages = _inbox_pop(consume=True, all_messages=False,
+                              min_created_at=min_created_at)
+        if messages:
+            return messages[0]["text"]
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.06)
 
-    timeout_seconds is the total wait for speech (3..120, default 20); after speech
-    starts, listening ends once silence_seconds (0.4..5, default 1.2) of trailing
-    silence is detected. Returns the non-empty transcript. Raises NoSpeech when no
-    speech is detected, VoiceAborted when stop_check reports a reason (microphone
-    is closed and temp audio removed), and VoiceError on validation/audio/Hex errors.
+
+def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=None,
+           min_created_at: float | None = None) -> str:
+    """Return the next user utterance captured by the always-on background listener.
+
+    timeout_seconds is the total wait when no queued utterance is available
+    (3..120, default 20). The background listener captures speech only while
+    control is active, the HUD is visible and the microphone is enabled, and
+    queues each locally transcribed utterance; an already queued utterance is
+    returned immediately and consumed. min_created_at ignores older queued
+    messages (used by voice_ask to wait for a fresh reply). Raises NoSpeech on
+    timeout, VoiceAborted if stop_check reports pause/close/HUD loss, MicMuted
+    when the user muted microphone input, and VoiceError on invalid input.
     """
     try:
         timeout = float(timeout_seconds)
@@ -630,45 +996,16 @@ def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS,
     if not math.isfinite(timeout) or not MIN_LISTEN_SECONDS <= timeout <= MAX_LISTEN_SECONDS:
         raise VoiceError(f"timeout_seconds must be between {MIN_LISTEN_SECONDS:g} "
                          f"and {MAX_LISTEN_SECONDS:g}")
-    try:
-        silence = float(silence_seconds)
-    except (TypeError, ValueError) as exc:
-        raise VoiceError("silence_seconds must be a number from 0.4 to 5") from exc
-    if not math.isfinite(silence) or not MIN_SILENCE_SECONDS <= silence <= MAX_SILENCE_SECONDS:
-        raise VoiceError(f"silence_seconds must be between {MIN_SILENCE_SECONDS:g} "
-                         f"and {MAX_SILENCE_SECONDS:g}")
-    chosen_model = resolve_model(model)
-    chosen_language = resolve_language(language)
     if killswitch.MIC_STATE.is_muted():
         raise MicMuted()
     reason = _stop_reason(stop_check)
     if reason:
         raise VoiceAborted(reason)
-
-    with audio_lock():
-        if killswitch.MIC_STATE.is_muted():
-            raise MicMuted()
-        reason = _stop_reason(stop_check)
-        if reason:
-            raise VoiceAborted(reason)
-        TMP_DIR.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix="voice-", suffix=".wav", dir=str(TMP_DIR))
-        os.close(fd)
-        wav_path = Path(tmp_name)
-        try:
-            _write_state("listening")
-            _record_wav(wav_path, timeout, silence, stop_check)
-            reason = _stop_reason(stop_check)
-            if reason:
-                raise VoiceAborted(reason)
-            _write_state("transcribing")
-            return _transcribe(str(wav_path), chosen_model, chosen_language, stop_check)
-        finally:
-            clear_state()
-            try:
-                wav_path.unlink()
-            except OSError:
-                pass
+    ensure_daemon()
+    text = _wait_for_message(timeout, stop_check, min_created_at)
+    if text is None:
+        raise NoSpeech()
+    return text
 
 
 def status() -> dict:
@@ -688,12 +1025,19 @@ def status() -> dict:
         "output_error": None,
         "audio_busy": False,
         "microphone_muted": False,
+        "daemon_running": False,
+        "inbox_pending": 0,
         "activity": read_state(),
     }
     try:
         result["microphone_muted"] = killswitch.MIC_STATE.is_muted()
     except Exception:
         result["microphone_muted"] = True
+    try:
+        result["daemon_running"] = daemon_running()
+        result["inbox_pending"] = inbox_count()
+    except Exception:
+        pass
     try:
         result["model"] = resolve_model(None)
         result["language"] = resolve_language(None)
@@ -747,6 +1091,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tts-worker", action="store_true")
     parser.add_argument("--tts-voices", action="store_true")
+    parser.add_argument("--daemon", action="store_true")
     parser.add_argument("--voice", default="")
     parser.add_argument("--rate", type=int, default=0)
     args = parser.parse_args(argv)
@@ -756,6 +1101,8 @@ def _main(argv: list[str] | None = None) -> int:
         return _tts_worker_say(text, args.voice, args.rate)
     if args.tts_voices:
         return _tts_worker_voices()
+    if args.daemon:
+        return _daemon_loop()
     parser.print_help()
     return 2
 

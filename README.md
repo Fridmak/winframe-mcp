@@ -29,25 +29,28 @@ If it shows **ПАУЗА**, the user must press `Ctrl+Alt+K` (or click «Про�
 
 Two local MCP servers:
 
-- **`winframe`** (30 tools): Windows desktop GUI control — screen
+- **`winframe`** (31 tools): Windows desktop GUI control — screen
   screenshots (native 1:1 by default), mouse/keyboard (background window
   messages/UIA first, brief real-cursor fallback), UI Automation find/click,
   windows/programs, virtual AI cursor, edge glow + task HUD, `batch` for up to
   50 sequential actions in one call, clipboard-free Unicode input, optional
   local voice, and a hard gate: **every tool refuses while the HUD is not
   visible or control is paused**.
-- **Voice tools** in `winframe`: `voice_say` speaks text through Windows SAPI,
-  `voice_listen` records a spoken answer from the default microphone with
-  trailing-silence detection and transcribes it through the installed Hex app
-  (`hex transcribe`), `voice_ask` speaks then listens in one call, and
-  `voice_status` reports Hex/model/microphone/voice readiness (read-only, works
-  while paused). Audio stays on the PC and the temporary WAV is deleted; only
-  one voice action may use the audio devices across all WinFrame sessions.
-  Microphone capture and speech stop immediately when access is paused, closed
-  or the HUD disappears, and the HUD shows `Слушаю ответ…` / `Говорю: …`.
-  A separate HUD button and `Ctrl+Alt+M` toggle **only** microphone input: when
-  muted, `voice_listen` and `voice_ask` return `MIC_MUTED: ...` while desktop
-  control and `voice_say` keep working; the user alone controls the mute.
+- **Voice tools** in `winframe`: while control is active, the HUD is visible
+  and microphone input is enabled, a singleton background listener records
+  utterances with trailing-silence detection, transcribes them through the
+  installed Hex app (`hex transcribe`) and queues them in `voice-inbox.json`
+  (newest 20), even while the agent is busy. `voice_inbox` returns queued
+  transcripts; `voice_listen` waits for and consumes the next queued or live
+  utterance; `voice_ask` speaks a question then waits for a fresh reply;
+  `voice_say` speaks through Windows SAPI; `voice_status` reports
+  Hex/model/microphone/daemon/inbox readiness (read-only, works while paused).
+  Audio stays on the PC and temporary WAVs are deleted. Pause, close, hidden
+  HUD or microphone mute stops capture immediately; the HUD shows `Слушаю…` /
+  `Говорю: …`. A separate HUD button and `Ctrl+Alt+M` toggle **only**
+  microphone input: when muted, `voice_listen` and `voice_ask` return
+  `MIC_MUTED: ...` while desktop control and `voice_say` keep working; already
+  queued inbox messages remain readable and only the user can unmute.
 - **`winframe_system`** (8 system tools, patched Windows-MCP 0.9.1): `PowerShell`,
   `FileSystem`, `Registry`, `Process`, `Clipboard`, `Notification`, `Scrape`,
   `ControlStatus`. Built-in Windows-MCP desktop control and GUI tools are
@@ -91,7 +94,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (115 tests).
+4. runs the test suite (123 tests).
 
 ## Requirements
 
@@ -101,8 +104,9 @@ It performs:
 - No administrator rights needed for the default per-user install.
 - Optional voice input: [Hex for Windows](https://anoma.ly/hex/windows) installed
   with a local speech model. `install.ps1` does not install Hex or download
-  models. `voice_say` needs only built-in Windows SAPI voices; `voice_listen`
-  and `voice_ask` need a working `hex transcribe`. By default the model and
+  models. `voice_say` needs only built-in Windows SAPI voices; the background
+  listener, `voice_inbox`, `voice_listen` and `voice_ask` need a working
+  `hex transcribe`. By default the model and
   language come from Hex's settings (`gigaam_v3` / `ru` when absent); override
   with `WINFRAME_VOICE_MODEL` / `WINFRAME_VOICE_LANGUAGE`, or point
   `WINFRAME_HEX` at `hex.com`.
@@ -118,8 +122,9 @@ State files live in `%LOCALAPPDATA%\winframe`:
 `control-state.json`, `hud.json`, `activity.json`, `hud-pos.json`, transient
 `voice.json` and `voice-tmp/` (temporary WAVs are deleted after each call and
 stale recordings older than 1 h are cleaned at server startup), persistent
-`voice-mute.json` (user microphone mute), plus tray icons. `actions.log` in the
-repo directory is rotated automatically.
+`voice-mute.json` (user microphone mute), `voice-inbox.json` (shared queue of
+up to 20 background transcripts), plus tray icons. `actions.log` in the repo
+directory is rotated automatically.
 
 ## Limitations
 
@@ -134,11 +139,14 @@ repo directory is rotated automatically.
   shrink (then use `coords="screenshot"` or scale by the note).
 - Voice recognition uses Hex's local model and needs the Hex app; speech output
   uses installed Windows SAPI voices (Russian Irina when present). Speaker
-  playback can echo into a microphone, so headphones give the best results.
-  Voice tools require active control with a visible HUD and work turn-by-turn
-  (`voice_ask` / `voice_listen`); there is no always-on wake word. Microphone
-  mute (`Ctrl+Alt+M` / HUD button) persists until toggled and does not pause
-  desktop control or `voice_say`.
+  playback can echo into a microphone, so headphones give the best results; the
+  listener pauses capture while `voice_say` plays. Voice tools require active
+  control with a visible HUD. While the microphone is enabled, the background
+  listener runs continuously (no wake word) and queues speech, but MCP cannot
+  interrupt the model mid-turn: queued speech is handled when the agent calls
+  `voice_inbox` between steps or at the end of its turn. Microphone mute
+  (`Ctrl+Alt+M` / HUD button) persists until toggled and does not pause desktop
+  control or `voice_say`.
 
 ## Development
 

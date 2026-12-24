@@ -2,12 +2,13 @@
 
 ## Components
 
-- `server.py` — MCP server `winframe` (30 tools). Loads lazily
+- `server.py` — MCP server `winframe` (31 tools). Loads lazily
   `uiautomation`, `mss`, `sounddevice`/NumPy (voice), and runs OpenCV/NumPy
   template matching in a short-lived subprocess (`find_on_screen`). All tools
   except read-only `control_status` and `voice_status` are wrapped by `_guard`:
   paused check, HUD-visible gate, fail-safe corner check, error normalization
-  and activity heartbeat.
+  and activity heartbeat. `voice_inbox` returns queued background transcripts;
+  `voice_listen`/`voice_ask` consume the shared inbox.
 - `bginput.py` — background routes: UI Automation patterns, posted window
   messages, and a `borrow` fallback that temporarily uses the real input and
   restores the user's cursor/focus.
@@ -22,14 +23,18 @@
   `Ctrl+Alt+K` toggle/reopen, `Ctrl+Alt+Q` close, `Ctrl+Alt+M` microphone mute
   toggle, `MicState` (`voice-mute.json`, missing = unmuted, corrupt = muted),
   tray icon; the process stays connected when access is closed.
-- `voice.py` — local voice I/O: `speak` runs Windows SAPI in a short-lived
-  helper process (`voice.py --tts-worker`); `listen` records 16 kHz mono audio
-  with trailing-silence detection, transcribes through `hex transcribe` using
-  the installed Hex model, writes a transient `voice.json` marker for the HUD
-  and deletes its temporary WAV. A named mutex `Local\WinFrameVoiceAudio`
-  serializes audio across all server processes; `stop_check` aborts TTS or
-  microphone capture on pause/close/hidden HUD, while `MicState` aborts only
-  listening (`MicMuted`) when the user mutes the microphone and never blocks TTS.
+- `voice.py` — local voice I/O. `speak` runs Windows SAPI in a short-lived
+  helper process (`voice.py --tts-worker`) under `Local\WinFrameVoiceAudio`.
+  A singleton background listener (`voice.py --daemon`, mutex
+  `Local\WinFrameVoiceDaemon`) records 16 kHz mono audio with trailing-silence
+  detection only while control is active, the HUD is visible and microphone
+  input is unmuted; it transcribes each utterance through `hex transcribe`,
+  deletes its WAV and appends the text to `voice-inbox.json` (newest 20,
+  serialized by `Local\WinFrameVoiceInbox`). Capture pauses while speaking
+  (`audio_lock_busy()`), writes a transient `voice.json` `ambient` marker for
+  the HUD (30 s heartbeat), and stops the stream on pause/close/HUD loss/mute.
+  `listen` waits on the inbox; `inbox` drains it; `MicMuted` aborts only
+  listening when the user mutes the microphone and never blocks TTS.
 - `safety.py`, `resources.py`, `routing.py` — download/install command filter,
   process-kill safety, launch resource limits, message routing tables.
 - `install/` — installer helper scripts and pinned Windows-MCP 0.9.1 patches.
@@ -44,13 +49,17 @@
 - `hud.json` — title/tasks/active/target, written by `update_hud`.
 - `activity.json` — heartbeat/target written on actions.
 - `hud-pos.json` — saved HUD position.
-- `voice.json` — transient voice activity marker (`speaking`, `listening`,
-  `transcribing`) read by the HUD; removed on finish/abort/close, cleared at
-  startup only when the audio lock is free (so another workspace's active voice
-  marker survives), and markers older than 180 s are ignored.
+- `voice.json` — transient voice activity marker (`speaking`, `ambient`,
+  `listening`, `transcribing`) read by the HUD; the background listener writes
+  `ambient` with a 30 s heartbeat while capturing; removed on finish/abort/close,
+  cleared at startup only when the audio lock is free (so another workspace's
+  active voice marker survives), and markers older than 180 s are ignored.
 - `voice-mute.json` — persistent user microphone mute flag (`{muted, changed_at}`,
   missing = unmuted, corrupt = muted fail-safe); toggled only by the user via
   `Ctrl+Alt+M` or the HUD microphone button and preserved across pauses/restarts.
+- `voice-inbox.json` — shared queue of up to 20 background transcripts
+  (`{id, text, created_at, duration}`), oldest first; serialized by
+  `Local\WinFrameVoiceInbox` and consumed by `voice_inbox`/`voice_listen`.
 - `voice-tmp/` — short-lived WAV recordings; each file is deleted in `finally`
   and leftovers older than 1 h are removed at server startup.
 - `tray-active.ico`, `tray-paused.ico`.
@@ -82,11 +91,16 @@ workspace's active recording untouched.
    name. If the owner exits, a watchdog promotes another server process within
    ~2 s. HUD dragging polls the mouse button instead of `SetCapture`, so user
    drags cannot capture the agent's synthetic mouse input.
-7. Voice tools use only local engines: Hex on-device transcription and Windows
-   SAPI speech. They obey the same HUD-visible, unpaused, access-open gate;
-   pause/close/hidden HUD aborts playback and closes the microphone within one
-   ~50 ms audio block. The cross-process audio mutex allows one utterance or
-   recording at a time, and no audio or transcript leaves the machine.
-   Microphone mute (`Ctrl+Alt+M` / HUD button) is independent of pause/close:
-   it aborts recording with `MIC_MUTED` and blocks `voice_listen`/`voice_ask`,
-   while desktop tools and `voice_say` remain available; agents cannot unmute.
+7. Voice uses only local engines: Hex on-device transcription and Windows SAPI
+   speech. A singleton background listener captures only while control is
+   active, the HUD is visible and microphone input is enabled; pause/close/HUD
+   loss/mute closes the microphone within one ~50 ms audio block. TTS holds
+   `Local\WinFrameVoiceAudio`; capture pauses while it is held, so speaker output
+   is not transcribed. Transcribed utterances queue in `voice-inbox.json`
+   (newest 20); `voice_listen`/`voice_ask` read the queue and MCP is pull-based,
+   so speech is handled when the agent calls `voice_inbox`/`voice_listen` (MCP
+   cannot interrupt the model mid-turn). No audio or transcript leaves the PC.
+8. Microphone mute (`Ctrl+Alt+M` / HUD button) is independent of pause/close:
+   it aborts recording with `MIC_MUTED`, blocks `voice_listen`/`voice_ask` and
+   stops the listener, while desktop tools, `voice_say` and already queued
+   inbox messages remain available; agents cannot unmute.

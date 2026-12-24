@@ -946,6 +946,8 @@ def _voice_hud_line(data, now: float, paused: bool) -> str:
         return ""
     mode = str(data.get("mode") or "")
     text = str(data.get("text") or "").strip()
+    if mode == "ambient":
+        return "Слушаю…"
     if mode == "listening":
         return "Слушаю ответ…"
     if mode == "transcribing":
@@ -1123,8 +1125,14 @@ class ClaudeCursor:
 
     def _do_action(self, action: str) -> None:
         if action == "pause":
-            self._state.toggle()
+            paused = self._state.toggle()
             self._hud_dirty = True
+            if not paused:
+                try:
+                    import voice
+                    voice.ensure_daemon()
+                except Exception:
+                    pass
             return
         if action == "mic":
             self._mic_state.toggle()

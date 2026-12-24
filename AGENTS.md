@@ -21,12 +21,15 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 
 - Every `winframe` and `winframe_system` tool refuses while the HUD is not
   visible or control is paused. Do not try to work around that via shell.
-- Voice tools (`voice_say`, `voice_listen`, `voice_ask`) stay behind the same
-  HUD/pause/close gate and are local-only (Hex transcription + Windows SAPI).
-  Use them only when the user asks to talk by voice, keep turns short, ask one
-  question per `voice_ask`, never speak secrets, and stop on `VOICE_ABORTED`.
+- Voice tools (`voice_say`, `voice_listen`, `voice_ask`, `voice_inbox`) stay
+  behind the same HUD/pause/close gate and are local-only (Hex transcription +
+  Windows SAPI). A background listener queues speech while the microphone is
+  enabled; call `voice_inbox` at the start of a voice turn, between long task
+  steps, and before finishing, and handle queued messages before continuing.
+  Keep spoken turns short, ask one question per `voice_ask`, never speak
+  secrets, and stop on `VOICE_ABORTED`.
   Microphone mute is user-only (`Ctrl+Alt+M` / HUD button): `MIC_MUTED` means do
-  not listen or retry; `voice_say` still works and desktop control stays active.
+  not listen or retry; `voice_say` and desktop control still work.
   `voice_status` is read-only and works while paused for setup checks.
 - Prefer `batch` for repetitive UI sequences and one verification screenshot
   afterwards; prefer `screenshot(window=...)` / `region=...` for checks.

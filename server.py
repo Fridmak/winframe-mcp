@@ -161,6 +161,7 @@ def _overlay_watchdog() -> None:
             try:
                 CURSOR = overlay.ClaudeCursor()
                 _audit("OVERLAY_OWNER_TAKEOVER", pid=os.getpid())
+                _ensure_voice_daemon()
             except Exception as exc:
                 _audit("OVERLAY_TAKEOVER_FAILED", error=str(exc)[:200])
             return
@@ -252,28 +253,36 @@ TASKS PANEL (HUD):
     and clear=True only returns it to the compact status view.
 
 VOICE (optional local speech):
-  * `voice_say` speaks text aloud; `voice_listen` records a spoken answer and
-    returns its local transcript; `voice_ask` speaks a question and then listens
-    for the reply; `voice_status` reports Hex/model/microphone/voice diagnostics.
+  * A local background listener runs while control is active, the HUD is visible
+    and microphone input is enabled. It continuously captures the user's speech,
+    transcribes it on-device with Hex, and queues each utterance in the shared
+    voice inbox even while you are busy or not calling a voice tool.
+  * `voice_inbox(timeout_seconds=0, consume=True)` returns queued utterances as
+    JSON: {"messages": [{"text": ..., "age_seconds": ...}],
+    "microphone_muted": bool}. Call `voice_inbox()` at the start of every turn in
+    voice mode, between long task steps, and before telling the user you are
+    finished; handle queued user speech before continuing. `voice_listen` waits
+    for and consumes the next queued/live utterance; `voice_ask` speaks a question
+    then waits for a fresh reply; `voice_say` only speaks; `voice_status` reports
+    Hex/model/microphone/daemon/inbox diagnostics.
   * Use voice only when the user asks to talk by voice or the session is already
-    a voice conversation. Do not switch ordinary text requests to speech.
-  * Keep spoken turns to 1-3 short sentences, one question at a time. Call
-    `voice_ask(question)` and use the returned `USER_SAID: ...` text as the
-    user's reply; answer with another `voice_ask` or `voice_say`. If it returns
+    a voice conversation. Do not switch ordinary text requests to speech. Keep
+    spoken turns to 1-3 short sentences, one question at a time. Use
+    `USER_SAID: ...` or inbox text as the user's reply. If listening returns
     `NO_SPEECH:`, ask once more or stop using voice. If it returns
     `VOICE_ABORTED:`, the user paused/closed access or hid the HUD: stop and
-    wait. Never speak secrets, passwords, or payment details.
+    wait. Never speak secrets, passwords, or payment details. If the user says
+    to stop talking (for example "стоп", "хватит", "тихо"), acknowledge briefly
+    and stop using voice.
   * Voice is local-only: Hex transcribes the microphone on-device and Windows
     SAPI speaks on-device; temporary WAV files are deleted. Voice tools obey the
-    same HUD-visible, unpaused, access-open gate as every other tool. If the user
-    says to stop talking (for example "стоп", "хватит", "тихо"), acknowledge
-    briefly and stop using voice.
+    same HUD-visible, unpaused, access-open gate as every other tool.
   * The user can mute ONLY the microphone with the HUD microphone button or
     Ctrl+Alt+M without pausing control. That mute is controlled only by the
-    user: never try to unmute it yourself. While muted, voice_say still works,
-    but voice_listen/voice_ask return `MIC_MUTED: ...`; do not retry listening,
-    continue working (or use voice_say for a brief update) and wait for the user
-    to unmute.
+    user: never try to unmute it yourself. While muted the background listener
+    stops and voice_listen/voice_ask return `MIC_MUTED: ...`; voice_say and
+    desktop tools still work, and already queued inbox messages can still be
+    read. Do not retry listening; continue working or wait for the user.
 """
 
 mcp = MCPServer("winframe", instructions=INSTRUCTIONS, version="1.0.0")
@@ -367,6 +376,7 @@ def _request_access(tool: str) -> bool:
         killswitch.STATE.reopen()
         _audit("ACCESS_GRANTED", tool=tool)
         _wait_hud_visible(2.0)
+        _ensure_voice_daemon()
         return True
     finally:
         _access_request_lock.release()
@@ -385,6 +395,13 @@ def _wait_hud_visible(timeout: float = 1.5) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.025)
+
+
+def _ensure_voice_daemon() -> None:
+    try:
+        voice_io.ensure_daemon()
+    except Exception:
+        pass
 
 
 def _voice_stop_reason() -> str | None:
@@ -1479,12 +1496,10 @@ def _voice_say_impl(text: str, voice_name: str = "", rate: int = 0) -> str:
 
 
 def _voice_listen_impl(timeout_seconds: float = 20.0,
-                       silence_seconds: float = 1.2,
-                       language: str = "", model: str = "") -> str:
+                       min_created_at: float | None = None) -> str:
     transcript = voice_io.listen(
-        timeout_seconds=timeout_seconds, silence_seconds=silence_seconds,
-        language=language or None, model=model or None,
-        stop_check=_voice_stop_reason,
+        timeout_seconds=timeout_seconds, stop_check=_voice_stop_reason,
+        min_created_at=min_created_at,
     )
     _audit("VOICE_LISTEN", chars=len(transcript))
     return f"USER_SAID: {transcript}"
@@ -1509,39 +1524,68 @@ def voice_say(text: str, voice: str = "", rate: int = 0) -> str:
 
 @mcp.tool()
 @_guard
-def voice_listen(timeout_seconds: float = 20.0, silence_seconds: float = 1.2,
-                 language: str = "", model: str = "") -> str:
-    """Record the user's spoken answer from the default microphone and transcribe it locally.
+def voice_listen(timeout_seconds: float = 20.0) -> str:
+    """Wait for and consume the next utterance captured by the background listener.
 
-    timeout_seconds: total wait for speech, 3..120 (default 20). silence_seconds:
-    trailing silence that ends recording after speech starts, 0.4..5 (default 1.2).
-    language/model: optional Hex/BCP-47 overrides; empty uses Hex settings or
-    WINFRAME_VOICE_LANGUAGE/WINFRAME_VOICE_MODEL (fallback ru / gigaam_v3).
-    Returns "USER_SAID: <transcript>", "NO_SPEECH: ..." when no speech is heard,
-    "VOICE_ABORTED: ..." if the user pauses/closes access or hides the HUD (the
-    microphone is closed immediately), "MIC_MUTED: ..." when the user muted the
-    microphone (HUD button / Ctrl+Alt+M) without pausing, or "error: ...". Audio
-    is transcribed by the local Hex app and the temporary WAV is deleted; nothing
-    is kept or uploaded."""
-    return _voice_call("listen", lambda: _voice_listen_impl(
-        timeout_seconds, silence_seconds, language, model))
+    timeout_seconds: total wait when no queued utterance is available, 3..120
+    (default 20). While control is active, the HUD is visible and the microphone
+    is enabled, the background listener continuously transcribes speech with the
+    local Hex app and queues it; an already queued message returns immediately.
+    Returns "USER_SAID: <transcript>", "NO_SPEECH: ..." when no queued or live
+    utterance arrives before the timeout, "VOICE_ABORTED: ..." if the user pauses/
+    closes access or hides the HUD, "MIC_MUTED: ..." when the microphone is muted
+    (HUD button / Ctrl+Alt+M), or "error: ...". Temporary WAVs are deleted and
+    nothing is uploaded."""
+    return _voice_call("listen", lambda: _voice_listen_impl(timeout_seconds))
 
 
 @mcp.tool()
 @_guard
-def voice_ask(text: str, timeout_seconds: float = 20.0, silence_seconds: float = 1.2,
-              voice: str = "", rate: int = 0, language: str = "", model: str = "") -> str:
-    """Speak a question aloud, then record and transcribe the user's spoken reply.
+def voice_inbox(timeout_seconds: float = 0.0, consume: bool = True) -> str:
+    """Return speech the user said earlier that was queued by the background listener.
+
+    Call this at the start of a voice turn, between long task steps, and before
+    ending your reply: the background listener captures and transcribes speech
+    even while you are busy or another tool is running. timeout_seconds (0..120,
+    default 0) optionally waits for at least one message. consume=True (default)
+    removes returned messages from the shared inbox; consume=False peeks.
+    Returns JSON {"messages": [{"text": ..., "age_seconds": ...}],
+    "microphone_muted": bool}; an empty list means nothing was said. Works with
+    already queued messages even while the microphone is muted. Returns
+    "VOICE_ABORTED: ..." if paused/closed/HUD hidden during a wait, or
+    "error: ..."."""
+    def run() -> str:
+        messages = voice_io.inbox(timeout_seconds=timeout_seconds, consume=consume,
+                                  stop_check=_voice_stop_reason)
+        now = time.time()
+        queued = [{
+            "text": message.get("text", ""),
+            "age_seconds": round(max(0.0, now - float(message.get("created_at") or 0)), 1),
+        } for message in messages]
+        _audit("VOICE_INBOX", count=len(queued), consume=bool(consume))
+        return json.dumps({"messages": queued,
+                           "microphone_muted": killswitch.MIC_STATE.is_muted()},
+                          ensure_ascii=False)
+
+    return _voice_call("inbox", run)
+
+
+@mcp.tool()
+@_guard
+def voice_ask(text: str, timeout_seconds: float = 20.0,
+              voice: str = "", rate: int = 0) -> str:
+    """Speak a question aloud, then wait for the user's fresh spoken reply.
 
     Convenience wrapper around voice_say + a short echo cooldown + voice_listen.
     text: brief question (1-1500 chars), one question at a time. voice/rate are
-    passed to SAPI; timeout_seconds/silence_seconds/language/model are passed to
-    listening (same ranges and defaults as voice_listen).
+    passed to SAPI; timeout_seconds (3..120, default 20) bounds waiting for the
+    reply after the question finishes. Older already-queued messages are ignored
+    (read them separately with voice_inbox).
     Returns the same outcomes as voice_listen ("USER_SAID: ...", "NO_SPEECH: ...",
     "VOICE_ABORTED: ...", "MIC_MUTED: ...", "error: ..."); if the microphone is
     muted before the call, nothing is spoken and voice_ask returns "MIC_MUTED: ...".
-    If VOICE_ABORTED occurs before listening, the microphone is never opened. Keep
-    spoken replies short and conversational."""
+    If VOICE_ABORTED occurs before listening, no reply is awaited. Keep spoken
+    replies short and conversational."""
     def run() -> str:
         if killswitch.MIC_STATE.is_muted():
             raise voice_io.MicMuted()
@@ -1553,7 +1597,7 @@ def voice_ask(text: str, timeout_seconds: float = 20.0, silence_seconds: float =
         stop = _voice_stop_reason()
         if stop:
             raise voice_io.VoiceAborted(stop)
-        return _voice_listen_impl(timeout_seconds, silence_seconds, language, model)
+        return _voice_listen_impl(timeout_seconds, min_created_at=time.time())
 
     return _voice_call("ask", run)
 
@@ -1726,10 +1770,14 @@ if __name__ == "__main__":
             _audit("HUD_STALE_CLEARED")
     _audit("server_start", pid=os.getpid(), protected=sorted(PROTECTED_PIDS),
            paused=killswitch.STATE.is_paused(), overlay_owner=overlay_owner)
-    killswitch.start_controller(
-        on_change=lambda paused: _audit("KILL_SWITCH", paused=paused))
+    def _on_kill_switch(paused: bool) -> None:
+        _audit("KILL_SWITCH", paused=paused)
+        if not paused:
+            _ensure_voice_daemon()
+    killswitch.start_controller(on_change=_on_kill_switch)
     if overlay_owner:
         CURSOR = overlay.ClaudeCursor()
+        _ensure_voice_daemon()
     else:
         CURSOR = _CursorProxy()
         threading.Thread(target=_overlay_watchdog, name="overlay-watchdog", daemon=True).start()

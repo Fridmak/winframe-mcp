@@ -19,9 +19,17 @@ import voice
 @pytest.fixture
 def voice_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice, "VOICE_STATE_PATH", tmp_path / "voice.json")
+    monkeypatch.setattr(voice, "VOICE_INBOX_PATH", tmp_path / "voice-inbox.json")
     monkeypatch.setattr(voice, "TMP_DIR", tmp_path / "voice-tmp")
     monkeypatch.setattr(voice, "_AUDIO_MUTEX_NAME",
                         f"Local\\WinFrameVoiceTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice, "_INBOX_MUTEX_NAME",
+                        f"Local\\WinFrameInboxTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice, "_DAEMON_MUTEX_NAME",
+                        f"Local\\WinFrameDaemonTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice, "ensure_daemon", lambda: True)
+    monkeypatch.setattr(killswitch, "STATE",
+                        killswitch.ControlState(tmp_path / "control-state.json"))
     monkeypatch.setattr(killswitch, "MIC_STATE",
                         killswitch.MicState(tmp_path / "voice-mute.json"))
     return tmp_path
@@ -166,96 +174,166 @@ def test_audio_lock_is_exclusive_and_released(voice_env):
 
 
 # ------------------------------------------------------------------- listening
-def test_listen_records_vad_transcribes_and_cleans_up(voice_env, monkeypatch):
+def test_record_wav_vad_writes_audio_and_releases_mic(voice_env, monkeypatch):
     fake = FakeSD(_blocks([(0.0, 3), (0.03, 6), (0.0, 20)]))
     monkeypatch.setattr(voice, "_sd", lambda: fake)
-    seen = {}
-
-    def fake_transcribe(path, model, language, stop_check=None):
-        seen["path"] = path
-        seen["model"] = model
-        seen["language"] = language
-        seen["mode"] = voice.read_state()["mode"]
-        assert Path(path).exists()
-        with wave.open(path, "rb") as wav:
-            seen["duration"] = wav.getnframes() / wav.getframerate()
-            assert wav.getframerate() == voice.SAMPLE_RATE
-        return "нарисуй цветок"
-
-    monkeypatch.setattr(voice, "_transcribe", fake_transcribe)
-    text = voice.listen(timeout_seconds=3, silence_seconds=0.4)
-    assert text == "нарисуй цветок"
-    assert seen["model"] == "gigaam_v3" and seen["language"] == "ru"
-    assert seen["mode"] == "transcribing"
-    assert 0.6 <= seen["duration"] < 2.0
+    path = voice_env / "clip.wav"
+    voice._record_wav(path, 3, 0.4)
     assert fake.streams[0].closed
-    assert not voice.VOICE_STATE_PATH.exists()
-    assert list(voice.TMP_DIR.glob("*.wav")) == []
+    with wave.open(str(path), "rb") as wav:
+        assert wav.getframerate() == voice.SAMPLE_RATE
+        assert 0.6 <= wav.getnframes() / wav.getframerate() < 2.0
 
 
-def test_listen_no_speech_raises_and_releases_mic(voice_env, monkeypatch):
+def test_record_wav_no_speech_raises_and_releases_mic(voice_env, monkeypatch):
     fake = FakeSD([])
     monkeypatch.setattr(voice, "_sd", lambda: fake)
-    called = []
-    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: called.append(1) or "text")
+    path = voice_env / "clip.wav"
     with pytest.raises(voice.NoSpeech):
-        voice.listen(timeout_seconds=3, silence_seconds=0.4)
-    assert called == []
+        voice._record_wav(path, 3, 0.4)
     assert fake.reads == int(3 / (voice.BLOCK_FRAMES / voice.SAMPLE_RATE))
     assert fake.streams[0].closed
-    assert not voice.VOICE_STATE_PATH.exists()
-    assert list(voice.TMP_DIR.glob("*.wav")) == []
+    assert not path.exists()
 
 
-def test_listen_abort_closes_stream_and_deletes_wav(voice_env, monkeypatch):
+def test_record_wav_abort_closes_stream(voice_env, monkeypatch):
     fake = FakeSD([])
     monkeypatch.setattr(voice, "_sd", lambda: fake)
-    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: "never")
 
     def stop():
         return "paused by user" if fake.reads >= 3 else None
 
     with pytest.raises(voice.VoiceAborted, match="paused by user"):
-        voice.listen(timeout_seconds=3, silence_seconds=0.4, stop_check=stop)
+        voice._record_wav(voice_env / "clip.wav", 3, 0.4, stop_check=stop)
     assert fake.streams[0].closed
-    assert not voice.VOICE_STATE_PATH.exists()
-    assert list(voice.TMP_DIR.glob("*.wav")) == []
-
-
-def test_listen_validation(voice_env, monkeypatch):
-    monkeypatch.setattr(voice, "_sd", lambda: pytest.fail("must not open audio"))
-    for kwargs in ({"timeout_seconds": 2}, {"timeout_seconds": 121},
-                   {"silence_seconds": 0.1}, {"silence_seconds": 6},
-                   {"timeout_seconds": float("nan")}, {"language": "bad lang"},
-                   {"model": "--x"}):
-        with pytest.raises(voice.VoiceError):
-            voice.listen(**kwargs)
-
-
-def test_listen_refuses_when_microphone_muted(voice_env, monkeypatch):
-    killswitch.MIC_STATE.set_muted(True)
-    monkeypatch.setattr(voice, "_sd", lambda: pytest.fail("must not open audio"))
-    with pytest.raises(voice.MicMuted):
-        voice.listen(timeout_seconds=3, silence_seconds=0.4)
-    assert not voice.VOICE_STATE_PATH.exists()
 
 
 def test_muting_mid_recording_aborts_and_releases_mic(voice_env, monkeypatch):
     fake = FakeSD([])
     monkeypatch.setattr(voice, "_sd", lambda: fake)
-    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: "never")
 
-    def mute_after_three_blocks():
+    def stop():
         if fake.reads >= 3:
             killswitch.MIC_STATE.set_muted(True)
         return None
 
     with pytest.raises(voice.MicMuted):
-        voice.listen(timeout_seconds=3, silence_seconds=0.4,
-                     stop_check=mute_after_three_blocks)
+        voice._record_wav(voice_env / "clip.wav", 3, 0.4, stop_check=stop)
     assert fake.streams[0].closed
-    assert not voice.VOICE_STATE_PATH.exists()
-    assert list(voice.TMP_DIR.glob("*.wav")) == []
+
+
+def test_listen_returns_queued_message_without_opening_mic(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "_sd", lambda: pytest.fail("must not open audio"))
+    voice._inbox_add("привет", 1.0)
+    assert voice.listen(timeout_seconds=3) == "привет"
+    assert voice.inbox() == []
+
+
+def test_listen_validation(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "_sd", lambda: pytest.fail("must not open audio"))
+    for kwargs in ({"timeout_seconds": 2}, {"timeout_seconds": 121},
+                   {"timeout_seconds": float("nan")}):
+        with pytest.raises(voice.VoiceError):
+            voice.listen(**kwargs)
+    for bad in (-1, 121, float("nan")):
+        with pytest.raises(voice.VoiceError):
+            voice.inbox(timeout_seconds=bad)
+
+
+def test_listen_refuses_when_microphone_muted(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "_sd", lambda: pytest.fail("must not open audio"))
+    killswitch.MIC_STATE.set_muted(True)
+    voice._inbox_add("queued while muted", 0.5)
+    with pytest.raises(voice.MicMuted):
+        voice.listen(timeout_seconds=3)
+    # queued messages remain readable through voice_inbox even while muted
+    messages = voice.inbox()
+    assert [m["text"] for m in messages] == ["queued while muted"]
+
+
+def test_listen_aborts_on_stop_before_queue(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "_sd", lambda: pytest.fail("must not open audio"))
+    voice._inbox_add("late", 0.1)
+    with pytest.raises(voice.VoiceAborted, match="paused by user"):
+        voice.listen(timeout_seconds=3, stop_check=lambda: "paused by user")
+    assert len(voice.inbox()) == 1
+
+
+def test_wait_for_message_filters_old_and_times_out(voice_env):
+    voice._inbox_add("old", 0.1)
+    with voice._inbox_lock():
+        messages = voice._inbox_read_unlocked()
+        messages[0]["created_at"] = time.time() - 100
+        voice._inbox_write_unlocked(messages)
+    assert voice._wait_for_message(0.05, min_created_at=time.time() - 10) is None
+    assert voice._wait_for_message(0.05, min_created_at=time.time() - 200) == "old"
+    assert voice.inbox() == []
+
+
+def test_inbox_collects_trims_consumes_and_peeks(voice_env):
+    for index in range(25):
+        voice._inbox_add(f"m{index}", 0.1)
+    peeked = voice.inbox(consume=False)
+    assert len(peeked) == voice.MAX_INBOX_MESSAGES
+    assert peeked[0]["text"] == "m5" and peeked[-1]["text"] == "m24"
+    consumed = voice.inbox(consume=True)
+    assert [m["text"] for m in consumed] == [m["text"] for m in peeked]
+    assert voice.inbox() == []
+    assert voice.inbox_count() == 0
+
+
+def test_daemon_control_and_capture_reasons(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "_hud_visible", lambda: True)
+    assert voice._daemon_control_reason() is None
+    killswitch.STATE.set_paused(True)
+    assert voice._daemon_control_reason() == "paused by the user"
+    killswitch.STATE.close_access()
+    assert voice._daemon_control_reason() == "access closed by the user"
+    killswitch.STATE.reopen()
+    killswitch.MIC_STATE.set_muted(True)
+    assert voice._daemon_control_reason() == "microphone muted by the user"
+    killswitch.MIC_STATE.set_muted(False)
+    monkeypatch.setattr(voice, "_hud_visible", lambda: False)
+    assert voice._daemon_control_reason() == "the HUD is not visible"
+    monkeypatch.setattr(voice, "_hud_visible", lambda: True)
+    with voice.audio_lock():
+        assert voice._daemon_capture_stop_reason() == "assistant is speaking"
+
+
+def test_daemon_transcribe_job_queues_and_deletes_wav(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "_daemon_control_reason", lambda: None)
+    monkeypatch.setattr(voice, "resolve_model", lambda: "gigaam_v3")
+    monkeypatch.setattr(voice, "resolve_language", lambda: "ru")
+    seen = {}
+
+    def fake_transcribe(path, model, language, stop_check=None):
+        seen.update(path=path, model=model, language=language)
+        return "нарисуй цветок"
+
+    monkeypatch.setattr(voice, "_transcribe", fake_transcribe)
+    path = voice_env / "utterance.wav"
+    path.write_bytes(b"RIFF")
+    assert voice._DAEMON_TRANSCRIBE_SLOTS.acquire(blocking=False)
+    voice._daemon_transcribe_job(path, time.time() - 1.0)
+    messages = voice.inbox()
+    assert [m["text"] for m in messages] == ["нарисуй цветок"]
+    assert seen["model"] == "gigaam_v3" and seen["language"] == "ru"
+    assert not path.exists()
+
+
+def test_daemon_transcribe_job_discards_when_muted(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "_daemon_control_reason",
+                        lambda: "microphone muted by the user" if killswitch.MIC_STATE.is_muted() else None)
+    monkeypatch.setattr(voice, "resolve_model", lambda: "gigaam_v3")
+    monkeypatch.setattr(voice, "resolve_language", lambda: "ru")
+    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: "should not queue")
+    killswitch.MIC_STATE.set_muted(True)
+    path = voice_env / "utterance.wav"
+    path.write_bytes(b"RIFF")
+    assert voice._DAEMON_TRANSCRIBE_SLOTS.acquire(blocking=False)
+    voice._daemon_transcribe_job(path, time.time())
+    assert voice.inbox() == []
+    assert not path.exists()
 
 
 def test_transcribe_builds_hex_command(monkeypatch):
@@ -317,6 +395,8 @@ def test_status_snapshot(voice_env, monkeypatch):
     monkeypatch.setattr(voice, "_find_hex", lambda: r"C:\hex\hex.com")
     monkeypatch.setattr(voice, "_sd", lambda: FakeSD([]))
     monkeypatch.setattr(voice, "_list_tts_voices", lambda: ["Microsoft Irina Desktop - Russian"])
+    monkeypatch.setattr(voice, "daemon_running", lambda: True)
+    monkeypatch.setattr(voice, "inbox_count", lambda: 2)
 
     def fake_run(cmd, **kwargs):
         assert "--version" in cmd
@@ -330,6 +410,8 @@ def test_status_snapshot(voice_env, monkeypatch):
     assert data["output"]["name"] == "Fake Speaker"
     assert data["audio_busy"] is False
     assert data["microphone_muted"] is False
+    assert data["daemon_running"] is True
+    assert data["inbox_pending"] == 2
     assert data["model"] and data["language"]
     assert data["input_error"] is None and data["output_error"] is None
     killswitch.MIC_STATE.set_muted(True)
@@ -340,6 +422,7 @@ def test_status_snapshot(voice_env, monkeypatch):
 def test_voice_hud_line_modes_and_staleness():
     now = time.time()
     assert overlay._voice_hud_line(None, now, False) == ""
+    assert overlay._voice_hud_line({"mode": "ambient", "updated_at": now}, now, False) == "Слушаю…"
     assert overlay._voice_hud_line({"mode": "listening", "updated_at": now}, now, False) == "Слушаю ответ…"
     assert overlay._voice_hud_line({"mode": "transcribing", "updated_at": now}, now, False) == "Распознаю речь…"
     assert overlay._voice_hud_line({"mode": "speaking", "text": "Привет",
@@ -379,9 +462,15 @@ def server_env(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_hud_visible", lambda: True)
     monkeypatch.setattr(server.win32api, "GetCursorPos", lambda: (500, 500))
     monkeypatch.setattr(voice, "VOICE_STATE_PATH", tmp_path / "voice.json")
+    monkeypatch.setattr(voice, "VOICE_INBOX_PATH", tmp_path / "voice-inbox.json")
     monkeypatch.setattr(voice, "TMP_DIR", tmp_path / "voice-tmp")
     monkeypatch.setattr(voice, "_AUDIO_MUTEX_NAME",
                         f"Local\\WinFrameVoiceToolTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice, "_INBOX_MUTEX_NAME",
+                        f"Local\\WinFrameInboxToolTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice, "_DAEMON_MUTEX_NAME",
+                        f"Local\\WinFrameDaemonToolTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice, "ensure_daemon", lambda: True)
     monkeypatch.setattr(killswitch, "MIC_STATE",
                         killswitch.MicState(tmp_path / "voice-mute.json"))
     return server, state
@@ -400,14 +489,14 @@ def test_server_voice_tools_respect_pause_gate(server_env, monkeypatch):
 def test_server_voice_tools_success_paths(server_env, monkeypatch):
     server, _ = server_env
     calls = {}
+    listen_calls = []
 
     def fake_speak(text, voice=None, rate=0, stop_check=None):
         calls["say"] = (text, voice, rate)
         assert stop_check() is None
 
-    def fake_listen(timeout_seconds=20.0, silence_seconds=1.2,
-                    language=None, model=None, stop_check=None):
-        calls["listen"] = (timeout_seconds, silence_seconds, language, model)
+    def fake_listen(timeout_seconds=20.0, stop_check=None, min_created_at=None):
+        listen_calls.append((timeout_seconds, min_created_at))
         assert stop_check() is None
         return "да, нарисуй"
 
@@ -416,9 +505,32 @@ def test_server_voice_tools_success_paths(server_env, monkeypatch):
     monkeypatch.setattr(server.time, "sleep", lambda seconds: None)
     assert server.voice_say("  Привет  ", voice="Irina", rate=1) == "SPOKEN: Привет"
     assert calls["say"] == ("Привет", "Irina", 1)
-    assert server.voice_listen(10, 1.0, "ru", "gigaam_v3") == "USER_SAID: да, нарисуй"
-    assert calls["listen"] == (10.0, 1.0, "ru", "gigaam_v3")
+    assert server.voice_listen(10) == "USER_SAID: да, нарисуй"
+    assert listen_calls[0] == (10.0, None)
     assert server.voice_ask("Нарисовать цветок?") == "USER_SAID: да, нарисуй"
+    assert listen_calls[1][0] == 20.0
+    assert listen_calls[1][1] is not None
+
+
+def test_server_voice_inbox_tool(server_env, monkeypatch):
+    server, _ = server_env
+    now = time.time()
+    captured = {}
+
+    def fake_inbox(timeout_seconds=0.0, consume=True, stop_check=None):
+        captured.update(timeout_seconds=timeout_seconds, consume=consume)
+        assert stop_check() is None
+        return [{"text": "первое", "created_at": now - 2.5, "duration": 1.0},
+                {"text": "второе", "created_at": now, "duration": 0.5}]
+
+    monkeypatch.setattr(server.voice_io, "inbox", fake_inbox)
+    data = json.loads(server.voice_inbox(timeout_seconds=0, consume=False))
+    assert [m["text"] for m in data["messages"]] == ["первое", "второе"]
+    assert data["messages"][0]["age_seconds"] >= 2.4
+    assert data["microphone_muted"] is False
+    assert captured == {"timeout_seconds": 0.0, "consume": False}
+    killswitch.MIC_STATE.set_muted(True)
+    assert json.loads(server.voice_inbox())["microphone_muted"] is True
 
 
 def test_server_voice_tool_outcomes(server_env, monkeypatch):
