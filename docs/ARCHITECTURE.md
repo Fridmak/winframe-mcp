@@ -51,10 +51,12 @@
     `Local\WinFrameVoiceInbox`, daemon status file, temp-WAV cleanup.
   - `voice_audio.py` — `sounddevice` capture, noise-floor calibration and soft
     spectral noise gate before transcription, VAD utterance recording with
-    `flush_on_mute`, periodic `on_partial` snapshots for live text, WAV
-    encoding. Trailing silence defaults to 1.6 s (`DEFAULT_SILENCE_SECONDS`,
-    overridable via `WINFRAME_VOICE_SILENCE_SECONDS`, 0.4..5 s) so natural
-    pauses do not split an utterance.
+    `flush_on_mute`, periodic `on_partial` snapshots for live text,
+    `trim_partial_frames` bounding partials to the last 12 s
+    (`PARTIAL_WINDOW_SECONDS`), WAV encoding. Trailing silence defaults to
+    1.6 s (`DEFAULT_SILENCE_SECONDS`, overridable via
+    `WINFRAME_VOICE_SILENCE_SECONDS`, 0.4..5 s) so natural pauses do not split
+    an utterance.
   - `voice_engine.py` — Hex model/language resolution from env/Hex settings,
     Hex CLI discovery, fast local API transcription (`POST /transcriptions`
     with the owner-only discovery token) with busy retries (`queue-full`,
@@ -66,11 +68,13 @@
     interrupt handling.
   - `voice_daemon.py` — singleton background listener (`--daemon`, mutex
     `Local\WinFrameVoiceDaemon`): ambient capture, HUD heartbeat, barge-in
-    monitor, one-slot live partial transcription (~1 s snapshots, generation-
-    guarded so stale jobs cannot overwrite newer speech, also published during
-    barge-in), tentative short captures, async final transcription jobs into
-    the inbox (serialized behind `_PARTIAL_LOCK` so they never race a partial
-    transcription for Hex), stale-version replacement via `voice-daemon.json`.
+    monitor, one-slot live partial transcription (~1 s snapshots from the last
+    `PARTIAL_WINDOW_SECONDS` of speech, `… ` prefix when truncated,
+    generation-guarded so stale jobs cannot overwrite newer speech, also
+    published during barge-in), tentative short captures, async final
+    transcription jobs into the inbox (serialized behind `_PARTIAL_LOCK` so
+    they never race a partial transcription for Hex), stale-version replacement
+    via `voice-daemon.json`.
   - `voice.py` — thin facade and CLI dispatcher: `inbox`/`listen_message`/
     `status`/`cleanup_startup`, CLI modes `--tts-worker`, `--tts-voices`,
     `--daemon`.

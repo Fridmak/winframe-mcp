@@ -19,6 +19,7 @@ SILENCE_ENV = "WINFRAME_VOICE_SILENCE_SECONDS"
 MIN_SILENCE_SECONDS = 0.4
 MAX_SILENCE_SECONDS = 5.0
 PARTIAL_INTERVAL_SECONDS = 1.0
+PARTIAL_WINDOW_SECONDS = 12.0
 CALIBRATION_BLOCKS = 5
 NOISE_PROFILE_SECONDS = 0.75
 NOISE_REDUCTION_ALPHA = 1.6
@@ -49,6 +50,19 @@ def open_sd():
             "to enable microphone input"
         ) from exc
     return sd
+
+
+def trim_partial_frames(frames: list) -> list:
+    """Return at most the last PARTIAL_WINDOW_SECONDS of capture frames.
+
+    Bounds live-partial transcription time for long monologues so the partial
+    transcript keeps refreshing instead of falling behind the speaker.
+    """
+    block_seconds = BLOCK_FRAMES / SAMPLE_RATE
+    max_blocks = max(1, int(round(PARTIAL_WINDOW_SECONDS / block_seconds)))
+    if len(frames) <= max_blocks:
+        return frames
+    return frames[-max_blocks:]
 
 
 def _noise_profile(frames: list):

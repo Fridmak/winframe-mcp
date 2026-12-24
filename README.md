@@ -46,9 +46,10 @@ Two local MCP servers:
   background noise floor and applies a soft spectral gate before transcription,
   so steady ambient noise neither triggers listening nor pollutes transcripts.
   While the user is still speaking,
-  a best-effort live partial transcript is refreshed about once per second:
-  the HUD shows `Слушаю: …`, and `voice_inbox` returns it in the non-consuming
-  `live` field. In live dialogue `voice_turn(say="...", timeout_seconds=15)` is
+  a best-effort live partial transcript is refreshed about once per second
+  from the last ~12 s of speech (prefixed with `… ` when truncated, so long
+  monologues keep updating); the HUD shows `Слушаю: …`, and `voice_inbox`
+  returns it in the non-consuming `live` field. In live dialogue `voice_turn(say="...", timeout_seconds=15)` is
   the preferred one-call turn: it first returns unconsumed speech from the last
   20 s (merged) or waits while a live partial is active, without speaking
   `say`; otherwise it speaks optional `say` and waits for the next complete
@@ -138,7 +139,7 @@ It performs:
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved) and copies the bundled
    agent skill to `~/.config/opencode/skills/winframe/SKILL.md`;
-4. runs the test suite (170 tests).
+4. runs the test suite (172 tests).
 
 ## Requirements
 

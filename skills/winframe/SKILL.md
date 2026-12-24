@@ -119,7 +119,8 @@ Dialogue timing rules:
   `{"messages": [...], "live": {...} or null, "microphone_muted": bool}`.
   Use it between long desktop task steps, to peek without consuming, or to
   drain older entries. `live` is the partial transcript while the user is
-  still speaking; it is non-consuming.
+  still speaking (computed from the last ~12 s of speech, `… ` prefix when
+  truncated); it is non-consuming.
 - `voice_listen(timeout_seconds=20, include_queued=False)` — waits only for a
   NEW utterance captured after the call starts. Use it when you explicitly do
   not want to speak; in dialogue prefer `voice_turn`.

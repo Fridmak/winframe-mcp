@@ -299,6 +299,16 @@ def test_record_wav_emits_partials_during_speech(voice_env, monkeypatch):
     assert fake.streams[0].closed
 
 
+def test_trim_partial_frames_bounds_window():
+    frames = list(range(1000))
+    trimmed = voice_audio.trim_partial_frames(frames)
+    block_seconds = voice_audio.BLOCK_FRAMES / voice_audio.SAMPLE_RATE
+    assert len(trimmed) == int(round(voice_audio.PARTIAL_WINDOW_SECONDS / block_seconds))
+    assert trimmed[-1] == frames[-1]
+    short = frames[:10]
+    assert voice_audio.trim_partial_frames(short) is short
+
+
 def test_record_wav_partial_callback_error_is_ignored(voice_env, monkeypatch):
     fake = FakeSD(_blocks([(0.0, 3), (0.03, 25), (0.0, 20)]))
     monkeypatch.setattr(voice_audio, "open_sd", lambda: fake)
@@ -482,6 +492,39 @@ def test_inbox_collects_trims_consumes_and_peeks(voice_env):
     assert [m["text"] for m in consumed] == [m["text"] for m in peeked]
     assert voice.inbox() == []
     assert voice_store.inbox_count() == 0
+
+
+def test_daemon_partial_snapshot_truncates_long_speech(voice_env, monkeypatch):
+    class InlineThread:
+        def __init__(self, target, args=(), kwargs=None, **kwargs_extra):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    monkeypatch.setattr(voice_daemon.threading, "Thread", InlineThread)
+    monkeypatch.setattr(voice_daemon, "gate_reason", lambda: None)
+    monkeypatch.setattr(voice_engine, "resolve_model", lambda: "gigaam_v3")
+    monkeypatch.setattr(voice_engine, "resolve_language", lambda: "ru")
+    monkeypatch.setattr(voice_engine, "transcribe_partial", lambda *a, **k: "хвост")
+    seen = {}
+    original_write = voice_audio.write_wav
+
+    def tracking_write(path, frames, sr=voice_audio.SAMPLE_RATE):
+        seen["frames"] = len(frames)
+        original_write(path, frames, sr)
+
+    monkeypatch.setattr(voice_audio, "write_wav", tracking_write)
+    frames = [np.zeros(voice_audio.BLOCK_FRAMES, dtype=np.float32)] * 400
+    generation = voice_daemon.next_live_generation()
+    try:
+        voice_daemon.queue_partial_snapshot(frames, time.time(), generation)
+        block_seconds = voice_audio.BLOCK_FRAMES / voice_audio.SAMPLE_RATE
+        assert seen["frames"] == int(round(voice_audio.PARTIAL_WINDOW_SECONDS / block_seconds))
+        assert voice_store.read_live()["text"] == "… хвост"
+    finally:
+        voice_daemon.invalidate_live()
 
 
 def test_daemon_status_roundtrip(voice_env):

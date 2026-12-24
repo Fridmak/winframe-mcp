@@ -240,7 +240,7 @@ def invalidate_live() -> None:
 
 
 def _partial_transcribe_job(wav_path: Path, speech_started_at: float,
-                            generation: int) -> None:
+                            generation: int, truncated: bool = False) -> None:
     """Transcribe one live snapshot and publish partial text when still current."""
     try:
         if (not live_generation_current(generation)
@@ -252,10 +252,11 @@ def _partial_transcribe_job(wav_path: Path, speech_started_at: float,
         if (not text.strip() or not live_generation_current(generation)
                 or control_state.MIC_STATE.is_muted() or gate_reason()):
             return
-        voice_store.write_live(text, speech_started_at)
+        live_text = f"… {text}" if truncated else text
+        voice_store.write_live(live_text, speech_started_at)
         state = voice_store.read_activity()
         if state is None or state.get("mode") == "ambient":
-            voice_store.write_activity("ambient", text)
+            voice_store.write_activity("ambient", live_text)
     except Exception:
         pass
     finally:
@@ -268,12 +269,14 @@ def _partial_transcribe_job(wav_path: Path, speech_started_at: float,
 
 def queue_partial_snapshot(frames: list, speech_started_at: float,
                            generation: int) -> None:
-    """Write a live capture snapshot and transcribe it in one background slot."""
+    """Write the recent live-capture window and transcribe it in one slot."""
     block_seconds = voice_audio.BLOCK_FRAMES / voice_audio.SAMPLE_RATE
     if not frames or len(frames) * block_seconds < LIVE_PARTIAL_MIN_SECONDS:
         return
     if not _PARTIAL_LOCK.acquire(blocking=False):
         return
+    trimmed = voice_audio.trim_partial_frames(frames)
+    truncated = len(trimmed) < len(frames)
     wav_path: Path | None = None
     try:
         paths.VOICE_TMP_DIR.mkdir(parents=True, exist_ok=True)
@@ -281,10 +284,10 @@ def queue_partial_snapshot(frames: list, speech_started_at: float,
             prefix="partial-", suffix=".wav", dir=str(paths.VOICE_TMP_DIR))
         os.close(fd)
         wav_path = Path(tmp_name)
-        voice_audio.write_wav(wav_path, frames, voice_audio.SAMPLE_RATE)
+        voice_audio.write_wav(wav_path, trimmed, voice_audio.SAMPLE_RATE)
         threading.Thread(
             target=_partial_transcribe_job,
-            args=(wav_path, speech_started_at, generation),
+            args=(wav_path, speech_started_at, generation, truncated),
             name="voice-partial", daemon=True).start()
     except Exception:
         if wav_path is not None:
