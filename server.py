@@ -52,6 +52,7 @@ import overlay  # noqa: E402
 import resources  # noqa: E402
 import routing  # noqa: E402
 import safety  # noqa: E402
+import voice as voice_io  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 LOG_PATH = HERE / "actions.log"
@@ -249,6 +250,24 @@ TASKS PANEL (HUD):
     Keep task texts short (2-6 words) in the user's language. This is the user's
     window into what you do; the panel is always visible while control is active,
     and clear=True only returns it to the compact status view.
+
+VOICE (optional local speech):
+  * `voice_say` speaks text aloud; `voice_listen` records a spoken answer and
+    returns its local transcript; `voice_ask` speaks a question and then listens
+    for the reply; `voice_status` reports Hex/model/microphone/voice diagnostics.
+  * Use voice only when the user asks to talk by voice or the session is already
+    a voice conversation. Do not switch ordinary text requests to speech.
+  * Keep spoken turns to 1-3 short sentences, one question at a time. Call
+    `voice_ask(question)` and use the returned `USER_SAID: ...` text as the
+    user's reply; answer with another `voice_ask` or `voice_say`. If it returns
+    `NO_SPEECH:`, ask once more or stop using voice. If it returns
+    `VOICE_ABORTED:`, the user paused/closed access or hid the HUD: stop and
+    wait. Never speak secrets, passwords, or payment details.
+  * Voice is local-only: Hex transcribes the microphone on-device and Windows
+    SAPI speaks on-device; temporary WAV files are deleted. Voice tools obey the
+    same HUD-visible, unpaused, access-open gate as every other tool. If the user
+    says to stop talking (for example "стоп", "хватит", "тихо"), acknowledge
+    briefly and stop using voice.
 """
 
 mcp = MCPServer("winframe", instructions=INSTRUCTIONS, version="1.0.0")
@@ -360,6 +379,19 @@ def _wait_hud_visible(timeout: float = 1.5) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.025)
+
+
+def _voice_stop_reason() -> str | None:
+    """Why an in-flight voice action must stop now, or None while it may continue."""
+    if killswitch.STATE.is_closed():
+        return "access closed by the user"
+    if killswitch.STATE.is_paused():
+        return "paused by the user"
+    if _confirm_pending.is_set():
+        return "a permission dialog is open"
+    if _MAIN_STARTED and not _hud_visible():
+        return "the HUD is not visible"
+    return None
 
 
 def _blocked_reason(tool: str) -> str | None:
@@ -1405,7 +1437,119 @@ def control_status() -> str:
         "hud_visible": _hud_visible(),
         "claude_cursor_overlay": _overlay_window_matches("WinFrameHud", visible_only=False),
         "overlay_hidden_from_screenshots": _overlay_window_matches("WinFrameHud", visible_only=False),
+        "voice_activity": voice_io.read_state(),
     }, indent=1)
+
+
+def _voice_call(action: str, fn) -> str:
+    try:
+        return fn()
+    except voice_io.VoiceAborted as exc:
+        _audit("VOICE_ABORTED", action=action, reason=exc.reason)
+        return (f"VOICE_ABORTED: {exc.reason}. Audio stopped and microphone released. "
+                "Stop and wait for the user.")
+    except voice_io.NoSpeech:
+        _audit("VOICE_NO_SPEECH", action=action)
+        return ("NO_SPEECH: no speech was detected before the timeout. "
+                "Ask the user again or continue without voice.")
+    except voice_io.VoiceError as exc:
+        _audit("VOICE_ERROR", action=action, error=str(exc)[:240])
+        return f"error: {exc}"
+
+
+def _voice_say_impl(text: str, voice_name: str = "", rate: int = 0) -> str:
+    normalized = (text or "").strip()
+    voice_io.speak(normalized, voice=voice_name or None, rate=rate,
+                   stop_check=_voice_stop_reason)
+    _audit("VOICE_SAY", chars=len(normalized))
+    return f"SPOKEN: {normalized[:160]}"
+
+
+def _voice_listen_impl(timeout_seconds: float = 20.0,
+                       silence_seconds: float = 1.2,
+                       language: str = "", model: str = "") -> str:
+    transcript = voice_io.listen(
+        timeout_seconds=timeout_seconds, silence_seconds=silence_seconds,
+        language=language or None, model=model or None,
+        stop_check=_voice_stop_reason,
+    )
+    _audit("VOICE_LISTEN", chars=len(transcript))
+    return f"USER_SAID: {transcript}"
+
+
+@mcp.tool()
+@_guard
+def voice_say(text: str, voice: str = "", rate: int = 0) -> str:
+    """Speak text aloud once through the local Windows SAPI voice (blocks until done).
+
+    text: plain text to speak, 1-1500 characters. voice: optional case-insensitive
+    SAPI voice description fragment from voice_status `tts_voices`; an empty or
+    unmatched fragment uses the Russian SAPI voice when installed, otherwise the
+    system default. rate: integer -10..10 (0 normal; negative slower, positive
+    faster).
+    Returns "SPOKEN: <preview>", "VOICE_ABORTED: ..." if the user pauses/closes
+    access or hides the HUD during playback, or "error: ...". Audio stays local and
+    does not change focus or clipboard. Prefer voice_ask for spoken questions."""
+    return _voice_call("say", lambda: _voice_say_impl(text, voice, rate))
+
+
+@mcp.tool()
+@_guard
+def voice_listen(timeout_seconds: float = 20.0, silence_seconds: float = 1.2,
+                 language: str = "", model: str = "") -> str:
+    """Record the user's spoken answer from the default microphone and transcribe it locally.
+
+    timeout_seconds: total wait for speech, 3..120 (default 20). silence_seconds:
+    trailing silence that ends recording after speech starts, 0.4..5 (default 1.2).
+    language/model: optional Hex/BCP-47 overrides; empty uses Hex settings or
+    WINFRAME_VOICE_LANGUAGE/WINFRAME_VOICE_MODEL (fallback ru / gigaam_v3).
+    Returns "USER_SAID: <transcript>", "NO_SPEECH: ..." when no speech is heard,
+    "VOICE_ABORTED: ..." if the user pauses/closes access or hides the HUD (the
+    microphone is closed immediately), or "error: ...". Audio is transcribed by the
+    local Hex app and the temporary WAV is deleted; nothing is kept or uploaded."""
+    return _voice_call("listen", lambda: _voice_listen_impl(
+        timeout_seconds, silence_seconds, language, model))
+
+
+@mcp.tool()
+@_guard
+def voice_ask(text: str, timeout_seconds: float = 20.0, silence_seconds: float = 1.2,
+              voice: str = "", rate: int = 0, language: str = "", model: str = "") -> str:
+    """Speak a question aloud, then record and transcribe the user's spoken reply.
+
+    Convenience wrapper around voice_say + a short echo cooldown + voice_listen.
+    text: brief question (1-1500 chars), one question at a time. voice/rate are
+    passed to SAPI; timeout_seconds/silence_seconds/language/model are passed to
+    listening (same ranges and defaults as voice_listen).
+    Returns the same outcomes as voice_listen ("USER_SAID: ...", "NO_SPEECH: ...",
+    "VOICE_ABORTED: ...", "error: ..."); if VOICE_ABORTED occurs before listening,
+    the microphone is never opened. Keep spoken replies short and conversational."""
+    def run() -> str:
+        _voice_say_impl(text, voice, rate)
+        stop = _voice_stop_reason()
+        if stop:
+            raise voice_io.VoiceAborted(stop)
+        time.sleep(0.25)
+        stop = _voice_stop_reason()
+        if stop:
+            raise voice_io.VoiceAborted(stop)
+        return _voice_listen_impl(timeout_seconds, silence_seconds, language, model)
+
+    return _voice_call("ask", run)
+
+
+@mcp.tool()
+def voice_status() -> str:
+    """Report local voice setup without using the microphone or speakers (read-only).
+
+    Returns JSON with Hex CLI/version, selected STT model/language, SAPI voices,
+    default microphone/output, audio-busy/activity flags, and control state. Works
+    even while paused or access-closed so the user/agent can troubleshoot setup."""
+    data = voice_io.status()
+    data["control_paused"] = killswitch.STATE.is_paused()
+    data["access_closed"] = killswitch.STATE.is_closed()
+    data["hud_visible"] = _hud_visible()
+    return json.dumps(data, ensure_ascii=False, indent=1)
 
 
 @mcp.tool()
@@ -1555,6 +1699,7 @@ if __name__ == "__main__":
                 (killswitch.STATE_DIR / name).unlink()
             except FileNotFoundError:
                 pass
+        voice_io.cleanup_startup()
         if cleared:
             _audit("HUD_STALE_CLEARED")
     _audit("server_start", pid=os.getpid(), protected=sorted(PROTECTED_PIDS),

@@ -20,6 +20,11 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 
 - Every `winframe` and `winframe_system` tool refuses while the HUD is not
   visible or control is paused. Do not try to work around that via shell.
+- Voice tools (`voice_say`, `voice_listen`, `voice_ask`) stay behind the same
+  HUD/pause/close gate and are local-only (Hex transcription + Windows SAPI).
+  Use them only when the user asks to talk by voice, keep turns short, ask one
+  question per `voice_ask`, never speak secrets, and stop on `VOICE_ABORTED`.
+  `voice_status` is read-only and works while paused for setup checks.
 - Prefer `batch` for repetitive UI sequences and one verification screenshot
   afterwards; prefer `screenshot(window=...)` / `region=...` for checks.
 - Do not resume control yourself; only the user presses `Ctrl+Alt+K` / the
@@ -27,6 +32,9 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 
 ## Development
 
-- `pytest` must stay green; tests live in `tests/`.
+- `pytest` must stay green; tests live in `tests/`. Voice tests use a fake
+  audio stream and never open real microphones or speakers.
+- `voice.py` reuses the installed Hex CLI for STT and a short-lived SAPI worker
+  for TTS; `sounddevice` is pinned in `requirements.txt`.
 - Windows-MCP patches are version-pinned to 0.9.1 in
   `install/apply_windows_mcp_patch.py`; keep idempotency.

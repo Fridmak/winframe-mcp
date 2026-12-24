@@ -2,11 +2,12 @@
 
 ## Components
 
-- `server.py` — MCP server `winframe` (26 tools). Loads lazily
-  `uiautomation`, `mss`, and runs OpenCV/NumPy template matching in a
-  short-lived subprocess (`find_on_screen`). All tools except `control_status`
-  are wrapped by `_guard`: paused check, HUD-visible gate, fail-safe corner
-  check, error normalization and activity heartbeat.
+- `server.py` — MCP server `winframe` (30 tools). Loads lazily
+  `uiautomation`, `mss`, `sounddevice`/NumPy (voice), and runs OpenCV/NumPy
+  template matching in a short-lived subprocess (`find_on_screen`). All tools
+  except read-only `control_status` and `voice_status` are wrapped by `_guard`:
+  paused check, HUD-visible gate, fail-safe corner check, error normalization
+  and activity heartbeat.
 - `bginput.py` — background routes: UI Automation patterns, posted window
   messages, and a `borrow` fallback that temporarily uses the real input and
   restores the user's cursor/focus.
@@ -20,6 +21,13 @@
 - `killswitch.py` — shared `control-state.json` (`paused`, `closed`),
   `Ctrl+Alt+K` toggle/reopen, `Ctrl+Alt+Q` close, tray icon; the process stays
   connected when access is closed.
+- `voice.py` — local voice I/O: `speak` runs Windows SAPI in a short-lived
+  helper process (`voice.py --tts-worker`); `listen` records 16 kHz mono audio
+  with trailing-silence detection, transcribes through `hex transcribe` using
+  the installed Hex model, writes a transient `voice.json` marker for the HUD
+  and deletes its temporary WAV. A named mutex `Local\WinFrameVoiceAudio`
+  serializes audio across all server processes; `stop_check` aborts TTS or
+  microphone capture on pause/close/hidden HUD.
 - `safety.py`, `resources.py`, `routing.py` — download/install command filter,
   process-kill safety, launch resource limits, message routing tables.
 - `install/` — installer helper scripts and pinned Windows-MCP 0.9.1 patches.
@@ -34,12 +42,19 @@
 - `hud.json` — title/tasks/active/target, written by `update_hud`.
 - `activity.json` — heartbeat/target written on actions.
 - `hud-pos.json` — saved HUD position.
+- `voice.json` — transient voice activity marker (`speaking`, `listening`,
+  `transcribing`) read by the HUD; removed on finish/abort/close, cleared at
+  startup only when the audio lock is free (so another workspace's active voice
+  marker survives), and markers older than 180 s are ignored.
+- `voice-tmp/` — short-lived WAV recordings; each file is deleted in `finally`
+  and leftovers older than 1 h are removed at server startup.
 - `tray-active.ico`, `tray-paused.ico`.
 - `close.request` — transient marker from HUD Close button to killswitch.
 
 `actions.log` in the install directory is rotated by `RotatingFileHandler`
-(256 KB, 2 backups). Stale HUD/activity/request/tmp files are removed on server
-start.
+(256 KB, 2 backups). Stale HUD/activity/request files are removed on server
+start; only voice WAV leftovers older than 1 h are removed, leaving another
+workspace's active recording untouched.
 
 ## Invariants
 
@@ -58,7 +73,12 @@ start.
    `winframe` processes may run concurrently. Only the owner of the
    `Local\WinFrameOverlayOwner` mutex creates the HUD/edge glow; other
    processes forward virtual-cursor moves through `cursor.json`, share
-   `hud.json`/`activity.json`, and check HUD visibility by class name. If the
-   owner exits, a watchdog promotes another server process within ~2 s.
-   HUD dragging polls the mouse button instead of `SetCapture`, so user drags
-   cannot capture the agent's synthetic mouse input.
+   `hud.json`/`activity.json`/`voice.json`, and check HUD visibility by class
+   name. If the owner exits, a watchdog promotes another server process within
+   ~2 s. HUD dragging polls the mouse button instead of `SetCapture`, so user
+   drags cannot capture the agent's synthetic mouse input.
+7. Voice tools use only local engines: Hex on-device transcription and Windows
+   SAPI speech. They obey the same HUD-visible, unpaused, access-open gate;
+   pause/close/hidden HUD aborts playback and closes the microphone within one
+   ~50 ms audio block. The cross-process audio mutex allows one utterance or
+   recording at a time, and no audio or transcript leaves the machine.

@@ -1,0 +1,747 @@
+"""Local voice I/O for WinFrame: Hex speech-to-text and Windows SAPI text-to-speech.
+
+Speech recognition reuses the user's installed Hex app and its local model
+through `hex transcribe` (no duplicate models, no cloud calls). Speech output
+uses the built-in Windows SAPI voice in a short-lived helper process so COM
+stays off the MCP server thread and an active utterance can be interrupted
+immediately when the user pauses or closes access.
+
+Only one voice operation may own the audio devices at a time across all
+WinFrame server processes; a named mutex enforces that. Temporary WAV files
+live under the WinFrame state directory and are deleted in `finally`.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ctypes
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+from collections import deque
+from pathlib import Path
+
+import killswitch
+
+VOICE_STATE_PATH = killswitch.STATE_DIR / "voice.json"
+TMP_DIR = killswitch.STATE_DIR / "voice-tmp"
+
+MAX_SPEAK_CHARS = 1500
+MIN_LISTEN_SECONDS = 3.0
+MAX_LISTEN_SECONDS = 120.0
+MIN_SILENCE_SECONDS = 0.4
+MAX_SILENCE_SECONDS = 5.0
+DEFAULT_LISTEN_SECONDS = 20.0
+DEFAULT_SILENCE_SECONDS = 1.2
+SAMPLE_RATE = 16000
+BLOCK_FRAMES = 800  # 50 ms at 16 kHz
+STATE_STALE_SECONDS = 180.0
+TRANSCRIBE_TIMEOUT_SECONDS = 60.0
+
+_AUDIO_MUTEX_NAME = "Local\\WinFrameVoiceAudio"
+_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$")
+
+
+class VoiceError(RuntimeError):
+    """Voice I/O could not run because of configuration, hardware or engine failure."""
+
+
+class VoiceAborted(VoiceError):
+    """The user paused/closed access or hid the HUD while voice I/O was active."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class NoSpeech(RuntimeError):
+    """Listening finished without a non-empty transcript."""
+
+
+def _kernel32():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return kernel32
+
+
+@contextlib.contextmanager
+def audio_lock():
+    """Acquire the cross-process audio lock, refusing immediately when busy."""
+    kernel32 = _kernel32()
+    handle = kernel32.CreateMutexW(None, 0, _AUDIO_MUTEX_NAME)
+    if not handle:
+        raise VoiceError("could not create the WinFrame voice audio mutex")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        raise VoiceError(
+            "voice audio is already in use by another WinFrame session; "
+            "wait for it to finish and try again"
+        )
+    try:
+        yield
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def audio_lock_busy() -> bool:
+    """Return whether another voice operation currently owns the audio devices."""
+    kernel32 = _kernel32()
+    handle = kernel32.CreateMutexW(None, 0, _AUDIO_MUTEX_NAME)
+    if not handle:
+        return True
+    if ctypes.get_last_error() == 183:
+        kernel32.CloseHandle(handle)
+        return True
+    kernel32.CloseHandle(handle)
+    return False
+
+
+def _write_state(mode: str, text: str = "") -> None:
+    data = {
+        "mode": mode,
+        "text": (text or "")[:100],
+        "updated_at": time.time(),
+        "pid": os.getpid(),
+    }
+    try:
+        path = VOICE_STATE_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def clear_state() -> None:
+    """Remove the HUD voice activity marker if present."""
+    try:
+        VOICE_STATE_PATH.unlink()
+    except OSError:
+        pass
+
+
+def read_state() -> dict | None:
+    """Return the current fresh voice activity marker, or None when idle/stale."""
+    try:
+        data = json.loads(VOICE_STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        age = time.time() - float(data.get("updated_at", 0))
+    except (TypeError, ValueError):
+        return None
+    if age < -30 or age > STATE_STALE_SECONDS:
+        return None
+    return data
+
+
+def cleanup_temp(max_age_seconds: float = 3600.0) -> None:
+    """Delete temporary voice recordings older than max_age_seconds.
+
+    Recent files may belong to a voice action running in another workspace's
+    server process, so startup cleanup must not touch them.
+    """
+    cutoff = time.time() - max(60.0, max_age_seconds)
+    try:
+        for path in TMP_DIR.iterdir():
+            if path.is_file() and path.suffix == ".wav":
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def cleanup_startup() -> None:
+    """Remove abandoned voice markers and stale recordings without racing active audio."""
+    try:
+        if not audio_lock_busy():
+            clear_state()
+    except Exception:
+        pass
+    cleanup_temp()
+
+
+def _stop_reason(stop_check) -> str | None:
+    if stop_check is None:
+        return None
+    try:
+        reason = stop_check()
+    except Exception:
+        return "control state is unavailable"
+    return str(reason) if reason else None
+
+
+def _hex_settings() -> dict:
+    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    path = Path(appdata) / "hex" / "settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def _validate_model(value: str | None) -> str:
+    text = (value or "").strip()
+    if not text or not _MODEL_RE.fullmatch(text):
+        raise VoiceError(
+            "model must be a Hex model id such as gigaam_v3 or whisper_large_v3_turbo"
+        )
+    return text
+
+
+def _validate_language(value: str | None) -> str:
+    text = (value or "").strip()
+    if not text or not _LANGUAGE_RE.fullmatch(text):
+        raise VoiceError("language must be a BCP-47 code such as ru or en")
+    return text
+
+
+def resolve_model(model: str | None = None) -> str:
+    """Choose the speech model from the argument, env, Hex settings, or default."""
+    if model and str(model).strip():
+        return _validate_model(model)
+    env = os.environ.get("WINFRAME_VOICE_MODEL", "").strip()
+    if env:
+        return _validate_model(env)
+    transcription = _hex_settings().get("transcription")
+    if isinstance(transcription, dict) and transcription.get("model"):
+        try:
+            return _validate_model(str(transcription["model"]))
+        except VoiceError:
+            pass
+    return "gigaam_v3"
+
+
+def resolve_language(language: str | None = None) -> str:
+    """Choose the speech language from the argument, env, Hex settings, or default."""
+    if language and str(language).strip():
+        return _validate_language(language)
+    env = os.environ.get("WINFRAME_VOICE_LANGUAGE", "").strip()
+    if env:
+        return _validate_language(env)
+    transcription = _hex_settings().get("transcription")
+    if isinstance(transcription, dict) and transcription.get("language"):
+        try:
+            return _validate_language(str(transcription["language"]))
+        except VoiceError:
+            pass
+    return "ru"
+
+
+def _find_hex() -> str:
+    env = os.environ.get("WINFRAME_HEX", "").strip()
+    if env:
+        candidate = Path(env)
+        if candidate.is_file():
+            return str(candidate)
+        raise VoiceError("WINFRAME_HEX does not point to a hex executable")
+    found = shutil.which("hex")
+    if found:
+        return found
+    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    for candidate in (
+        Path(appdata) / "hex" / "bin" / "hex.com",
+        Path(appdata) / "hex" / "bin" / "hex.exe",
+        Path.home() / ".local" / "bin" / "hex.exe",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    raise VoiceError(
+        "Hex is not installed or not on PATH; install Hex from https://anoma.ly/hex/windows "
+        "and run it once to download a speech model (or set WINFRAME_HEX)"
+    )
+
+
+def _terminate(proc: subprocess.Popen, grace: float = 0.5) -> None:
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _create_no_window() -> int:
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _run_monitored(cmd: list[str], *, timeout: float, stop_check=None,
+                   input_bytes: bytes | None = None) -> tuple[int, str, str]:
+    kwargs = {}
+    if input_bytes is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        kwargs["stdin"] = subprocess.PIPE
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=_create_no_window(), **kwargs,
+    )
+    try:
+        if input_bytes is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(input_bytes)
+                proc.stdin.close()
+            except OSError:
+                pass
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            reason = _stop_reason(stop_check)
+            if reason:
+                _terminate(proc)
+                raise VoiceAborted(reason)
+            if time.monotonic() >= deadline:
+                _terminate(proc)
+                raise VoiceError(f"voice helper timed out after {timeout:.0f}s")
+            time.sleep(0.05)
+        out, err = proc.communicate(timeout=2)
+        return (proc.returncode, out.decode("utf-8", "replace"),
+                err.decode("utf-8", "replace"))
+    finally:
+        if proc.poll() is None:
+            _terminate(proc)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except Exception:
+                pass
+
+
+# ------------------------------------------------------------------ text-to-speech
+def _tts_worker_say(text: str, voice: str, rate: int) -> int:
+    """Run inside the short-lived helper process: speak synchronously via SAPI."""
+    try:
+        import pythoncom
+        import win32com.client
+    except Exception as exc:
+        sys.stderr.write(f"SAPI COM support is unavailable: {exc}\n")
+        return 1
+    pythoncom.CoInitialize()
+    try:
+        speaker = win32com.client.Dispatch("SAPI.SpVoice")
+        tokens = speaker.GetVoices()
+        wanted = (voice or "").strip().casefold()
+        chosen = None
+        if wanted:
+            for index in range(tokens.Count):
+                token = tokens.Item(index)
+                if wanted in str(token.GetDescription()).casefold():
+                    chosen = token
+                    break
+        if chosen is None:
+            for index in range(tokens.Count):
+                token = tokens.Item(index)
+                description = str(token.GetDescription())
+                try:
+                    language = str(token.GetAttribute("Language"))
+                except Exception:
+                    language = ""
+                if "russian" in description.casefold() or language.strip().lower() in ("419", "0x419"):
+                    chosen = token
+                    break
+        if chosen is not None:
+            speaker.Voice = chosen
+        speaker.Rate = max(-10, min(10, int(rate)))
+        speaker.Volume = 100
+        speaker.Speak(text, 0)
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"SAPI speak failed: {type(exc).__name__}: {exc}\n")
+        return 1
+    finally:
+        try:
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass
+
+
+def _tts_worker_voices() -> int:
+    """Run inside the helper process: print one SAPI voice description per line."""
+    try:
+        import pythoncom
+        import win32com.client
+    except Exception:
+        return 1
+    pythoncom.CoInitialize()
+    try:
+        speaker = win32com.client.Dispatch("SAPI.SpVoice")
+        tokens = speaker.GetVoices()
+        for index in range(tokens.Count):
+            print(str(tokens.Item(index).GetDescription()))
+        return 0
+    except Exception:
+        return 1
+    finally:
+        try:
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass
+
+
+def _run_tts(text: str, voice: str, rate: int, stop_check=None) -> None:
+    reason = _stop_reason(stop_check)
+    if reason:
+        raise VoiceAborted(reason)
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--tts-worker",
+           "--voice", voice, "--rate", str(rate)]
+    timeout = min(180.0, max(15.0, 8.0 + len(text) * 0.35))
+    rc, _out, err = _run_monitored(cmd, timeout=timeout, stop_check=stop_check,
+                                   input_bytes=text.encode("utf-8"))
+    if rc != 0:
+        detail = err.strip()[-300:] or f"exit code {rc}"
+        raise VoiceError(f"Windows SAPI speech failed: {detail}")
+
+
+def _list_tts_voices() -> list[str]:
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--tts-voices"],
+            capture_output=True, timeout=8, stdin=subprocess.DEVNULL,
+            creationflags=_create_no_window(),
+        )
+    except Exception:
+        return []
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.decode("utf-8", "replace").splitlines()
+            if line.strip()]
+
+
+def speak(text: str, voice: str | None = None, rate: int = 0,
+          stop_check=None) -> None:
+    """Speak text aloud through Windows SAPI and block until playback finishes.
+
+    Raises VoiceError for invalid input, a busy audio lock, or SAPI failure.
+    Raises VoiceAborted when stop_check returns a reason before or during
+    playback; the helper process is terminated so playback stops at once.
+    The voice is chosen by case-insensitive description fragment, or defaults to
+    the Russian SAPI voice (falling back to the system default).
+    """
+    normalized = (text or "").strip()
+    if not normalized:
+        raise VoiceError("text must not be empty")
+    if len(normalized) > MAX_SPEAK_CHARS:
+        raise VoiceError(f"text is too long ({len(normalized)} chars); "
+                         f"maximum is {MAX_SPEAK_CHARS}")
+    if "\x00" in normalized:
+        raise VoiceError("text must not contain NUL characters")
+    selected_voice = (voice or "").strip()
+    if len(selected_voice) > 80 or any(c in selected_voice for c in "\r\n\x00"):
+        raise VoiceError("voice name must be a short single-line SAPI voice description")
+    try:
+        rate_value = int(rate)
+    except (TypeError, ValueError) as exc:
+        raise VoiceError("rate must be an integer from -10 to 10") from exc
+    if not -10 <= rate_value <= 10:
+        raise VoiceError("rate must be an integer from -10 to 10")
+    reason = _stop_reason(stop_check)
+    if reason:
+        raise VoiceAborted(reason)
+    with audio_lock():
+        reason = _stop_reason(stop_check)
+        if reason:
+            raise VoiceAborted(reason)
+        _write_state("speaking", normalized[:100])
+        try:
+            _run_tts(normalized, selected_voice, rate_value, stop_check)
+        finally:
+            clear_state()
+
+
+# ----------------------------------------------------------------- speech-to-text
+def _transcribe(wav_path: str, model: str, language: str, stop_check=None) -> str:
+    hex_exe = _find_hex()
+    cmd = [hex_exe, "transcribe", wav_path, "--model", model, "--language", language]
+    rc, out, err = _run_monitored(cmd, timeout=TRANSCRIBE_TIMEOUT_SECONDS,
+                                  stop_check=stop_check)
+    if rc != 0:
+        detail = (err.strip() or out.strip())[-400:] or f"exit code {rc}"
+        raise VoiceError(
+            f"Hex transcription failed (exit {rc}): {detail}. "
+            "Make sure Hex is installed, the selected model is downloaded, and "
+            "the model/language match (see Hex model list)."
+        )
+    text = out.strip()
+    if not text:
+        raise NoSpeech()
+    return text
+
+
+def _sd():
+    try:
+        import sounddevice as sd
+    except Exception as exc:
+        raise VoiceError(
+            "sounddevice is not installed; run install.ps1 (or uv pip install sounddevice) "
+            "to enable microphone input"
+        ) from exc
+    return sd
+
+
+def _write_wav(path: Path, frames: list, sr: int = SAMPLE_RATE) -> None:
+    import numpy as np
+    samples = np.concatenate(frames) if frames else np.zeros(0, dtype=np.float32)
+    samples = np.clip(samples, -1.0, 1.0)
+    pcm = (samples * 32767.0).astype("<i2")
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sr)
+        wav.writeframes(pcm.tobytes())
+
+
+def _record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
+                stop_check=None) -> None:
+    """Record one utterance to a 16 kHz mono WAV, ending on trailing silence.
+
+    Raises VoiceAborted if stop_check reports a reason, VoiceError on audio
+    failure, and NoSpeech when no speech starts within timeout_seconds.
+    """
+    reason = _stop_reason(stop_check)
+    if reason:
+        raise VoiceAborted(reason)
+    sd = _sd()
+    try:
+        import numpy as np
+    except Exception as exc:
+        raise VoiceError("numpy is required for microphone input") from exc
+
+    block_seconds = BLOCK_FRAMES / SAMPLE_RATE
+    noise_floor = 0.001
+    threshold = 0.005
+    speech_run = 0
+    started = False
+    silence_frames = 0
+    blocks_read = 0
+    elapsed = 0.0
+    pre_roll = deque(maxlen=6)
+    captured: list = []
+
+    try:
+        with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
+                            dtype="float32", blocksize=BLOCK_FRAMES) as stream:
+            while True:
+                reason = _stop_reason(stop_check)
+                if reason:
+                    raise VoiceAborted(reason)
+                data, _overflowed = stream.read(BLOCK_FRAMES)
+                x = data[:, 0] if getattr(data, "ndim", 1) > 1 else data
+                x = np.array(x, dtype=np.float32, copy=True).reshape(-1)
+                if x.size:
+                    rms = float(np.sqrt(np.mean(x * x)))
+                else:
+                    rms = 0.0
+                blocks_read += 1
+                elapsed = blocks_read * block_seconds
+
+                if not started:
+                    if rms >= threshold:
+                        speech_run += 1
+                        pre_roll.append(x)
+                        if speech_run >= 2:
+                            started = True
+                            captured = list(pre_roll)
+                            silence_frames = 0
+                    else:
+                        speech_run = 0
+                        pre_roll.append(x)
+                        if rms < threshold:
+                            if rms < noise_floor:
+                                noise_floor = 0.7 * noise_floor + 0.3 * rms
+                            else:
+                                noise_floor = 0.97 * noise_floor + 0.03 * rms
+                            threshold = max(0.004, min(0.05, noise_floor * 3.5))
+                else:
+                    captured.append(x)
+                    if rms < threshold * 0.65:
+                        silence_frames += 1
+                    else:
+                        silence_frames = 0
+                    if silence_frames * block_seconds >= silence_seconds:
+                        break
+
+                if elapsed >= timeout_seconds:
+                    break
+    except VoiceAborted:
+        raise
+    except VoiceError:
+        raise
+    except Exception as exc:
+        raise VoiceError(f"microphone capture failed: {type(exc).__name__}: {exc}") from exc
+
+    if not started or not captured:
+        raise NoSpeech()
+    _write_wav(path, captured, SAMPLE_RATE)
+
+
+def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS,
+           silence_seconds: float = DEFAULT_SILENCE_SECONDS,
+           language: str | None = None, model: str | None = None,
+           stop_check=None) -> str:
+    """Record one spoken answer from the default microphone and transcribe it locally.
+
+    timeout_seconds is the total wait for speech (3..120, default 20); after speech
+    starts, listening ends once silence_seconds (0.4..5, default 1.2) of trailing
+    silence is detected. Returns the non-empty transcript. Raises NoSpeech when no
+    speech is detected, VoiceAborted when stop_check reports a reason (microphone
+    is closed and temp audio removed), and VoiceError on validation/audio/Hex errors.
+    """
+    try:
+        timeout = float(timeout_seconds)
+    except (TypeError, ValueError) as exc:
+        raise VoiceError("timeout_seconds must be a number from 3 to 120") from exc
+    if not math.isfinite(timeout) or not MIN_LISTEN_SECONDS <= timeout <= MAX_LISTEN_SECONDS:
+        raise VoiceError(f"timeout_seconds must be between {MIN_LISTEN_SECONDS:g} "
+                         f"and {MAX_LISTEN_SECONDS:g}")
+    try:
+        silence = float(silence_seconds)
+    except (TypeError, ValueError) as exc:
+        raise VoiceError("silence_seconds must be a number from 0.4 to 5") from exc
+    if not math.isfinite(silence) or not MIN_SILENCE_SECONDS <= silence <= MAX_SILENCE_SECONDS:
+        raise VoiceError(f"silence_seconds must be between {MIN_SILENCE_SECONDS:g} "
+                         f"and {MAX_SILENCE_SECONDS:g}")
+    chosen_model = resolve_model(model)
+    chosen_language = resolve_language(language)
+    reason = _stop_reason(stop_check)
+    if reason:
+        raise VoiceAborted(reason)
+
+    with audio_lock():
+        reason = _stop_reason(stop_check)
+        if reason:
+            raise VoiceAborted(reason)
+        TMP_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="voice-", suffix=".wav", dir=str(TMP_DIR))
+        os.close(fd)
+        wav_path = Path(tmp_name)
+        try:
+            _write_state("listening")
+            _record_wav(wav_path, timeout, silence, stop_check)
+            reason = _stop_reason(stop_check)
+            if reason:
+                raise VoiceAborted(reason)
+            _write_state("transcribing")
+            return _transcribe(str(wav_path), chosen_model, chosen_language, stop_check)
+        finally:
+            clear_state()
+            try:
+                wav_path.unlink()
+            except OSError:
+                pass
+
+
+def status() -> dict:
+    """Return a JSON-serializable snapshot of local voice configuration and devices."""
+    result: dict = {
+        "tts_backend": "Windows SAPI",
+        "stt_backend": "Hex local transcription",
+        "model": None,
+        "language": None,
+        "hex_cli": None,
+        "hex_version": None,
+        "hex_error": None,
+        "tts_voices": [],
+        "microphone": None,
+        "output": None,
+        "input_error": None,
+        "output_error": None,
+        "audio_busy": False,
+        "activity": read_state(),
+    }
+    try:
+        result["model"] = resolve_model(None)
+        result["language"] = resolve_language(None)
+    except VoiceError as exc:
+        result["config_error"] = str(exc)
+    try:
+        hex_exe = _find_hex()
+        result["hex_cli"] = hex_exe
+        try:
+            proc = subprocess.run([hex_exe, "--version"], capture_output=True, timeout=5,
+                                  stdin=subprocess.DEVNULL, creationflags=_create_no_window())
+            version = (proc.stdout or proc.stderr).decode("utf-8", "replace").strip()
+            if version:
+                result["hex_version"] = version.splitlines()[0][:80]
+        except Exception:
+            pass
+    except VoiceError as exc:
+        result["hex_error"] = str(exc)
+    result["tts_voices"] = _list_tts_voices()
+    try:
+        sd = _sd()
+        try:
+            mic = sd.query_devices(kind="input")
+            result["microphone"] = {
+                "name": str(mic.get("name", "")),
+                "channels": int(mic.get("max_input_channels", 0)),
+                "sample_rate": int(mic.get("default_samplerate", 0)),
+            }
+        except Exception as exc:
+            result["input_error"] = str(exc)
+        try:
+            out = sd.query_devices(kind="output")
+            result["output"] = {
+                "name": str(out.get("name", "")),
+                "channels": int(out.get("max_output_channels", 0)),
+                "sample_rate": int(out.get("default_samplerate", 0)),
+            }
+        except Exception as exc:
+            result["output_error"] = str(exc)
+    except VoiceError as exc:
+        result["input_error"] = str(exc)
+        result["output_error"] = str(exc)
+    try:
+        result["audio_busy"] = audio_lock_busy()
+    except Exception:
+        result["audio_busy"] = False
+    return result
+
+
+def _main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tts-worker", action="store_true")
+    parser.add_argument("--tts-voices", action="store_true")
+    parser.add_argument("--voice", default="")
+    parser.add_argument("--rate", type=int, default=0)
+    args = parser.parse_args(argv)
+    if args.tts_worker:
+        raw = sys.stdin.buffer.read()
+        text = raw.decode("utf-8", "replace")
+        return _tts_worker_say(text, args.voice, args.rate)
+    if args.tts_voices:
+        return _tts_worker_voices()
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

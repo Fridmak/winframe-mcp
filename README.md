@@ -3,7 +3,8 @@
 A Windows desktop-control MCP for AI agents, built on the MIT-licensed
 [`vantixia/windows-control-mcp`](https://github.com/vantixia/windows-control-mcp)
 with a mandatory on-screen HUD, pause/close hotkeys, lightweight input layer,
-batch tool and a patched `Windows-MCP` companion for system tasks.
+batch tool, optional local voice I/O (Hex speech-to-text + Windows SAPI
+text-to-speech) and a patched `Windows-MCP` companion for system tasks.
 
 ## For AI agents: install this tool
 
@@ -28,12 +29,22 @@ If it shows **ПАУЗА**, the user must press `Ctrl+Alt+K` (or click «Про�
 
 Two local MCP servers:
 
-- **`winframe`** (26 tools): Windows desktop GUI control — screen
+- **`winframe`** (30 tools): Windows desktop GUI control — screen
   screenshots (native 1:1 by default), mouse/keyboard (background window
   messages/UIA first, brief real-cursor fallback), UI Automation find/click,
   windows/programs, virtual AI cursor, edge glow + task HUD, `batch` for up to
-  50 sequential actions in one call, clipboard-free Unicode input, and a hard
-  gate: **every tool refuses while the HUD is not visible or control is paused**.
+  50 sequential actions in one call, clipboard-free Unicode input, optional
+  local voice, and a hard gate: **every tool refuses while the HUD is not
+  visible or control is paused**.
+- **Voice tools** in `winframe`: `voice_say` speaks text through Windows SAPI,
+  `voice_listen` records a spoken answer from the default microphone with
+  trailing-silence detection and transcribes it through the installed Hex app
+  (`hex transcribe`), `voice_ask` speaks then listens in one call, and
+  `voice_status` reports Hex/model/microphone/voice readiness (read-only, works
+  while paused). Audio stays on the PC and the temporary WAV is deleted; only
+  one voice action may use the audio devices across all WinFrame sessions.
+  Microphone capture and speech stop immediately when access is paused, closed
+  or the HUD disappears, and the HUD shows `Слушаю ответ…` / `Говорю: …`.
 - **`winframe_system`** (8 system tools, patched Windows-MCP 0.9.1): `PowerShell`,
   `FileSystem`, `Registry`, `Process`, `Clipboard`, `Notification`, `Scrape`,
   `ControlStatus`. Built-in Windows-MCP desktop control and GUI tools are
@@ -73,7 +84,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (84 tests).
+4. runs the test suite (110 tests).
 
 ## Requirements
 
@@ -81,6 +92,13 @@ It performs:
 - [`uv`](https://docs.astral.sh/uv/)
 - Internet access during install (Python packages and Windows-MCP 0.9.1)
 - No administrator rights needed for the default per-user install.
+- Optional voice input: [Hex for Windows](https://anoma.ly/hex/windows) installed
+  with a local speech model. `install.ps1` does not install Hex or download
+  models. `voice_say` needs only built-in Windows SAPI voices; `voice_listen`
+  and `voice_ask` need a working `hex transcribe`. By default the model and
+  language come from Hex's settings (`gigaam_v3` / `ru` when absent); override
+  with `WINFRAME_VOICE_MODEL` / `WINFRAME_VOICE_LANGUAGE`, or point
+  `WINFRAME_HEX` at `hex.com`.
 
 ## Updating / maintaining patches
 
@@ -90,8 +108,10 @@ package: its patches live in `install/windows_mcp_patches/` and are applied by
 them, so rerun the patch script after upgrading (version is pinned to 0.9.1).
 
 State files live in `%LOCALAPPDATA%\winframe`:
-`control-state.json`, `hud.json`, `activity.json`, `hud-pos.json` and tray icons.
-`actions.log` in the repo directory is rotated automatically.
+`control-state.json`, `hud.json`, `activity.json`, `hud-pos.json`, transient
+`voice.json` and `voice-tmp/` (temporary WAVs are deleted after each call and
+stale recordings older than 1 h are cleaned at server startup), plus tray icons. `actions.log`
+in the repo directory is rotated automatically.
 
 ## Limitations
 
@@ -104,6 +124,11 @@ State files live in `%LOCALAPPDATA%\winframe`:
   processes are always protected.
 - Native screenshots are 1:1 with screen pixels by default; pass `max_width` to
   shrink (then use `coords="screenshot"` or scale by the note).
+- Voice recognition uses Hex's local model and needs the Hex app; speech output
+  uses installed Windows SAPI voices (Russian Irina when present). Speaker
+  playback can echo into a microphone, so headphones give the best results.
+  Voice tools require active control with a visible HUD and work turn-by-turn
+  (`voice_ask` / `voice_listen`); there is no always-on wake word.
 
 ## Development
 

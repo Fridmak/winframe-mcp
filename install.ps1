@@ -72,3 +72,15 @@ Write-Host "Installed. Restart OpenCode to load the new MCP servers."
 Write-Host "The panel is mandatory: desktop tools run only while the HUD is visible and active."
 Write-Host "Hotkeys: Ctrl+Alt+K = pause/resume/reopen, Ctrl+Alt+Q = close access/hide HUD (server stays connected)."
 Write-Host "After restart press Ctrl+Alt+K once if the panel says PAUSED."
+$HexCmd = Get-Command hex -ErrorAction SilentlyContinue
+if (-not $HexCmd) {
+    $HexCandidate = Join-Path $env:APPDATA "hex\bin\hex.com"
+    if (Test-Path $HexCandidate) { $HexCmd = Get-Item $HexCandidate }
+}
+if ($HexCmd) {
+    $HexPath = $HexCmd.Source
+    if (-not $HexPath) { $HexPath = $HexCmd.FullName }
+    Write-Host "Voice: Hex detected at $HexPath; voice_say uses Windows SAPI, voice_listen/voice_ask use Hex (local model)."
+} else {
+    Write-Host "Voice: Hex not found; voice_say still works with Windows SAPI. Install Hex from https://anoma.ly/hex/windows for voice_listen/voice_ask."
+}

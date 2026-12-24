@@ -83,6 +83,16 @@ class ControlState:
 STATE = ControlState()
 
 
+def clear_runtime_files() -> None:
+    """Remove HUD, activity and voice markers written for an active session."""
+    for path in (STATE_DIR / "hud.json", STATE_DIR / "activity.json",
+                 STATE_DIR / "voice.json"):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 # ------------------------------------------------------------ hotkey + tray icon
 OWNER = threading.Event()  # set while this process owns the hotkeys and the tray icon
 HOTKEY_ID = 0xC1A0
@@ -167,11 +177,7 @@ def _controller_loop(state: ControlState, on_change) -> None:
         with a refusal until the user reopens access (Ctrl+Alt+K / tray icon).
         """
         state.close_access()
-        for path in (STATE_DIR / "hud.json", STATE_DIR / "activity.json"):
-            try:
-                path.unlink()
-            except OSError:
-                pass
+        clear_runtime_files()
         refresh_icon(force=True)
         if on_change:
             try:

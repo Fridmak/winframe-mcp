@@ -59,7 +59,9 @@ PAUSED_SHOW_S = 900.0
 HUD_PATH = killswitch.STATE_DIR / "hud.json"
 HUD_POS_PATH = killswitch.STATE_DIR / "hud-pos.json"
 ACTIVITY_PATH = killswitch.STATE_DIR / "activity.json"
+VOICE_PATH = killswitch.STATE_DIR / "voice.json"
 CURSOR_REQUEST_PATH = killswitch.STATE_DIR / "cursor.json"
+VOICE_STALE_S = 180.0
 
 # Palette — dark navy card, warm orange accent, amber/grey when paused.
 TEXT = (241, 245, 249, 255)
@@ -72,6 +74,7 @@ SUCCESS = (52, 211, 153, 255)
 PAUSED_ACCENT = (245, 158, 11, 255)
 PAUSED_SOFT = (253, 216, 138, 255)
 TARGET = (143, 180, 224, 255)
+VOICE = (134, 239, 172, 255)
 HAIRLINE = (32, 46, 68, 255)
 BORDER = (42, 60, 88, 255)
 ROW_ACTIVE = (22, 36, 60, 255)
@@ -139,7 +142,7 @@ def _polyline(draw: ImageDraw.ImageDraw, pts, fill, width: int) -> None:
 
 def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
                       extra: int, paused: bool, hover: str | None,
-                      press: str | None):
+                      press: str | None, voice_line: str = ""):
     """Render the HUD window image (card + soft shadow) at supersampled quality.
 
     Returns (window_rgba_image, buttons, card_height). Button rectangles are in
@@ -154,6 +157,10 @@ def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
     target_cy = None
     if target:
         target_cy = y + 7
+        y += 16
+    voice_cy = None
+    if voice_line and not paused:
+        voice_cy = y + 7
         y += 16
     y += 7
     sep_y = y
@@ -204,6 +211,7 @@ def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
 
     title_font = _font("seguisb.ttf", 15 * S)
     target_font = _font("segoeui.ttf", 12 * S)
+    voice_font = _font("seguisb.ttf", 12 * S)
     section_font = _font("seguisb.ttf", 10 * S)
     body_font = _font("segoeui.ttf", 13 * S)
     body_semi = _font("seguisb.ttf", 13 * S)
@@ -253,6 +261,25 @@ def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
                                  (HUD_W - 42 - HUD_PAD_X) * S)
         draw.text((42 * S, (target_cy + 0.5) * S), target_text,
                   font=target_font, fill=TARGET, anchor="lm")
+
+    if voice_cy is not None and voice_line:
+        vc = VOICE
+        draw.rounded_rectangle(
+            [23.5 * S, (voice_cy - 5.5) * S, 28.5 * S, (voice_cy + 1.5) * S],
+            radius=2.5 * S, fill=vc)
+        draw.arc(
+            [21.2 * S, (voice_cy - 1.8) * S, 31.0 * S, (voice_cy + 5.2) * S],
+            0, 180, fill=vc, width=max(1, round(1.4 * S)))
+        draw.line(
+            [(26.1 * S, (voice_cy + 5.0) * S), (26.1 * S, (voice_cy + 8.2) * S)],
+            fill=vc, width=max(1, round(1.4 * S)))
+        draw.line(
+            [(22.8 * S, (voice_cy + 8.2) * S), (29.4 * S, (voice_cy + 8.2) * S)],
+            fill=vc, width=max(1, round(1.4 * S)))
+        voice_text = _ellipsize(
+            draw, voice_line, voice_font, (HUD_W - 44 - HUD_PAD_X) * S)
+        draw.text((44 * S, (voice_cy + 0.5) * S), voice_text,
+                  font=voice_font, fill=vc, anchor="lm")
 
     draw.line([(HUD_PAD_X * S, sep_y * S), ((HUD_W - HUD_PAD_X) * S, sep_y * S)],
               fill=HAIRLINE, width=S)
@@ -874,6 +901,21 @@ def _age(data, now: float) -> float:
     return max(0.0, now - stamp)
 
 
+def _voice_hud_line(data, now: float, paused: bool) -> str:
+    """Return the HUD status line for a voice activity marker, or empty when idle."""
+    if paused or not data or _age(data, now) > VOICE_STALE_S:
+        return ""
+    mode = str(data.get("mode") or "")
+    text = str(data.get("text") or "").strip()
+    if mode == "listening":
+        return "Слушаю ответ…"
+    if mode == "transcribing":
+        return "Распознаю речь…"
+    if mode == "speaking":
+        return f"Говорю: {text}" if text else "Говорю…"
+    return ""
+
+
 class ClaudeCursor:
     def __init__(self, state: killswitch.ControlState = killswitch.STATE):
         self._q: queue.Queue = queue.Queue()
@@ -1071,7 +1113,7 @@ class ClaudeCursor:
         self._dragging = False
 
     def _render_hud(self, hud_mtime, title: str, target: str, tasks: list[str],
-                    active: int, extra: int, paused: bool) -> None:
+                    active: int, extra: int, paused: bool, voice_line: str = "") -> None:
         sw, sh = self._screen_size()
         if self._card_x is None or self._card_y is None:
             self._card_x = max(8, (sw - HUD_W) // 2)
@@ -1080,7 +1122,8 @@ class ClaudeCursor:
         self._card_y = max(0, min(max(0, sh - 40), self._card_y))
 
         img, buttons, card_h = _render_hud_image(
-            title, target, tasks, active, extra, paused, self._hover, self._press)
+            title, target, tasks, active, extra, paused, self._hover, self._press,
+            voice_line)
         self._buttons = buttons
         self._card_h = card_h
         win_w, win_h = img.size
@@ -1105,7 +1148,7 @@ class ClaudeCursor:
             self._hud_shown = True
         self._hud_want_visible = True
         self._hud_sig = (hud_mtime, title, target, paused, tuple(tasks), active,
-                         extra, self._hover, self._press)
+                         extra, voice_line, self._hover, self._press)
 
     def _poll_hud(self, now: float, paused: bool) -> None:
         if self._state.is_closed():
@@ -1114,6 +1157,7 @@ class ClaudeCursor:
         self._hud_dirty = False
         entry = _read_json(HUD_PATH)
         activity = _read_json(ACTIVITY_PATH)
+        voice_entry = _read_json(VOICE_PATH)
         hud_data = None
         hud_mtime = None
         if entry is not None:
@@ -1121,6 +1165,8 @@ class ClaudeCursor:
             if _age(data, now) <= HUD_STALE_S:
                 hud_data = data
         act_data = activity[1] if activity is not None else None
+        voice_data = voice_entry[1] if voice_entry is not None else None
+        voice_line = _voice_hud_line(voice_data, now, paused)
 
         if hud_data is not None:
             title = str(hud_data.get("title") or "AI работает").strip() or "AI работает"
@@ -1141,12 +1187,12 @@ class ClaudeCursor:
         shown_tasks = tasks[:HUD_MAX_TASKS]
         extra = len(tasks) - len(shown_tasks)
         signature = (hud_mtime, title, target, paused, tuple(shown_tasks),
-                     active, extra, self._hover, self._press)
+                     active, extra, voice_line, self._hover, self._press)
         if signature == self._hud_sig and self._hud_shown:
             self._hud_want_visible = True
             return
         self._render_hud(hud_mtime, title, target, shown_tasks, active, extra,
-                         paused)
+                         paused, voice_line)
 
     # ---- cursor helpers ----
     def _start_glide(self, target) -> None:
