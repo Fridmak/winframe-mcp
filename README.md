@@ -52,7 +52,10 @@ Two local MCP servers:
   the preferred one-call turn: it first returns unconsumed speech from the last
   20 s (merged) or waits while a live partial is active, without speaking
   `say`; otherwise it speaks optional `say` and waits for the next complete
-  utterance, returning immediately when it ends. Use 8–15 s timeouts in
+  utterance, returning immediately when it ends. The silence deadline is
+  extended while a fresh live partial shows the user is still speaking
+  (including during barge-in), plus a short grace for the final transcript, so
+  long utterances do not time out mid-sentence. Use 8–15 s timeouts in
   dialogue and avoid 30 s waits. `voice_inbox` returns queued transcripts with
   `age_seconds` and `said_at`; `voice_listen` waits for and consumes NEW speech
   captured after the call (older queued items stay for `voice_inbox`;
@@ -135,7 +138,7 @@ It performs:
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved) and copies the bundled
    agent skill to `~/.config/opencode/skills/winframe/SKILL.md`;
-4. runs the test suite (166 tests).
+4. runs the test suite (167 tests).
 
 ## Requirements
 

@@ -249,8 +249,7 @@ def _partial_transcribe_job(wav_path: Path, speech_started_at: float,
         language = voice_engine.resolve_language()
         text = voice_engine.transcribe_partial(str(wav_path), model, language)
         if (not text.strip() or not live_generation_current(generation)
-                or control_state.MIC_STATE.is_muted() or gate_reason()
-                or voice_tts.audio_lock_busy()):
+                or control_state.MIC_STATE.is_muted() or gate_reason()):
             return
         voice_store.write_live(text, speech_started_at)
         state = voice_store.read_activity()
@@ -392,8 +391,10 @@ def barge_in_monitor() -> None:
     """While TTS plays, listen for ~2 s of user speech and stop playback.
 
     Speech captured after a barge-in is transcribed and queued once the user's
-    utterance ends. Short fragments are kept briefly as tentative captures so
-    pressing microphone mute after them still delivers what was said.
+    utterance ends; live partial transcripts are published while it lasts so
+    listening tools can keep waiting while the user is still talking. Short
+    fragments are kept briefly as tentative captures so pressing microphone
+    mute after them still delivers what was said.
     """
     if control_reason():
         return
@@ -403,6 +404,8 @@ def barge_in_monitor() -> None:
     except Exception:
         return
     block_seconds = voice_audio.BLOCK_FRAMES / voice_audio.SAMPLE_RATE
+    partial_interval_frames = max(
+        1, int(round(voice_audio.PARTIAL_INTERVAL_SECONDS / block_seconds)))
     silence_seconds = voice_audio.endpoint_silence_seconds()
     threshold = 0.012
     noise_floor = 0.004
@@ -414,6 +417,15 @@ def barge_in_monitor() -> None:
     silence_frames = 0
     interrupt_sent = False
     started_at = 0.0
+    next_partial_frames = 0
+    generation = next_live_generation()
+    voice_store.clear_live()
+
+    def reset_live_generation() -> int:
+        fresh = next_live_generation()
+        voice_store.clear_live()
+        return fresh
+
     try:
         with sd.InputStream(samplerate=voice_audio.SAMPLE_RATE, channels=1,
                             dtype="float32", blocksize=voice_audio.BLOCK_FRAMES) as stream:
@@ -426,10 +438,12 @@ def barge_in_monitor() -> None:
                         flush_tentative_captures()
                     else:
                         clear_tentative_captures()
+                    invalidate_live()
                     return
                 if not interrupt_sent and not voice_tts.audio_lock_busy():
                     if started and captured:
                         store_tentative_capture(captured, started_at)
+                    invalidate_live()
                     return
                 data, _overflowed = stream.read(voice_audio.BLOCK_FRAMES)
                 x = data[:, 0] if getattr(data, "ndim", 1) > 1 else data
@@ -445,6 +459,7 @@ def barge_in_monitor() -> None:
                             speech_blocks = 2
                             silence_frames = 0
                             started_at = time.time()
+                            next_partial_frames = len(captured) + partial_interval_frames
                     else:
                         speech_run = 0
                         pre_roll.append(x)
@@ -464,9 +479,6 @@ def barge_in_monitor() -> None:
                             and speech_blocks * block_seconds >= BARGE_IN_SPEECH_SECONDS):
                         interrupt_sent = True
                         control_state.request_speech_interrupt("barge_in")
-                    if (interrupt_sent
-                            and silence_frames * block_seconds >= silence_seconds):
-                        break
                     if (not interrupt_sent
                             and silence_frames * block_seconds >= silence_seconds):
                         # Too short to interrupt TTS; remember it briefly in case
@@ -478,11 +490,22 @@ def barge_in_monitor() -> None:
                         captured = []
                         speech_blocks = 0
                         silence_frames = 0
+                        generation = reset_live_generation()
                         if not voice_tts.audio_lock_busy():
+                            invalidate_live()
                             return
+                        continue
+                    if len(captured) >= next_partial_frames:
+                        next_partial_frames = len(captured) + partial_interval_frames
+                        queue_partial_snapshot(list(captured), started_at, generation)
+                    if (interrupt_sent
+                            and silence_frames * block_seconds >= silence_seconds):
+                        break
     except Exception as exc:
         log_daemon(f"barge_in_error {type(exc).__name__}: {exc}")
+        invalidate_live()
         return
+    invalidate_live()
     if interrupt_sent and captured:
         queue_capture_frames(captured, started_at)
 

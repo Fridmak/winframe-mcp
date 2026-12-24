@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import threading
 import time
 import types
 import wave
@@ -450,6 +451,27 @@ def test_wait_for_message_filters_old_and_times_out(voice_env):
     assert voice.inbox() == []
 
 
+def test_wait_for_message_extends_timeout_while_speech_active(voice_env):
+    voice_store.write_live("ещё говорю")
+
+    def finish_speech():
+        time.sleep(0.10)
+        voice_store.clear_live()
+        time.sleep(0.25)
+        voice_store.inbox_add("длинная фраза", 10.0)
+
+    worker = threading.Thread(target=finish_speech, daemon=True)
+    started = time.monotonic()
+    worker.start()
+    try:
+        found = voice._wait_for_message(0.15, min_created_at=time.time() - 1)
+    finally:
+        worker.join(timeout=2)
+        voice_store.clear_live()
+    assert found is not None and found["text"] == "длинная фраза"
+    assert time.monotonic() - started >= 0.3
+
+
 def test_inbox_collects_trims_consumes_and_peeks(voice_env):
     for index in range(25):
         voice_store.inbox_add(f"m{index}", 0.1)
@@ -552,12 +574,25 @@ def test_daemon_barge_in_interrupts_after_two_seconds_and_queues(voice_env, monk
     monkeypatch.setattr(voice_daemon, "gate_reason", lambda: None)
     monkeypatch.setattr(voice_engine, "resolve_model", lambda: "gigaam_v3")
     monkeypatch.setattr(voice_engine, "resolve_language", lambda: "ru")
-    monkeypatch.setattr(voice_engine, "transcribe_fast", lambda *a, **k: "подожди, я не договорил")
+    monkeypatch.setattr(voice_engine, "transcribe_partial",
+                        lambda *a, **k: "я перебиваю")
+    monkeypatch.setattr(voice_engine, "transcribe_fast",
+                        lambda *a, **k: "подожди, я не договорил")
+    live_seen = []
+    original_write_live = voice_store.write_live
+
+    def tracking_write_live(text, started_at=None):
+        live_seen.append(text)
+        original_write_live(text, started_at)
+
+    monkeypatch.setattr(voice_store, "write_live", tracking_write_live)
     monkeypatch.setattr(voice_tts, "audio_lock_busy", lambda: True)
     monkeypatch.setattr(voice_daemon.threading, "Thread", InlineThread)
     voice_daemon.barge_in_monitor()
     assert paths.SPEECH_INTERRUPT_PATH.exists()
     assert [m["text"] for m in voice.inbox()] == ["подожди, я не договорил"]
+    assert live_seen and all(text == "я перебиваю" for text in live_seen)
+    assert not paths.VOICE_LIVE_PATH.exists()
     assert fake.streams[0].closed
 
 
@@ -595,6 +630,7 @@ def test_daemon_barge_in_short_speech_flushed_on_mute(voice_env, monkeypatch):
     monkeypatch.setattr(voice_engine, "resolve_model", lambda: "gigaam_v3")
     monkeypatch.setattr(voice_engine, "resolve_language", lambda: "ru")
     monkeypatch.setattr(voice_engine, "transcribe_fast", lambda *a, **k: "короткая фраза")
+    monkeypatch.setattr(voice_engine, "transcribe_partial", lambda *a, **k: "")
     monkeypatch.setattr(voice_tts, "audio_lock_busy", lambda: True)
     monkeypatch.setattr(voice_daemon.threading, "Thread", InlineThread)
     voice_daemon.barge_in_monitor()
@@ -610,6 +646,7 @@ def test_daemon_barge_in_ignores_short_sounds(voice_env, monkeypatch):
     monkeypatch.setattr(voice_daemon, "control_reason", lambda: None)
     monkeypatch.setattr(voice_tts, "audio_lock_busy", lambda: fake.reads < 25)
     monkeypatch.setattr(voice_engine, "transcribe_fast", lambda *a, **k: pytest.fail("must not transcribe"))
+    monkeypatch.setattr(voice_engine, "transcribe_partial", lambda *a, **k: "")
     voice_daemon.barge_in_monitor()
     assert not paths.SPEECH_INTERRUPT_PATH.exists()
     assert voice.inbox() == []

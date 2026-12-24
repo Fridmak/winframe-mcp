@@ -33,6 +33,7 @@ MIN_LISTEN_SECONDS = 3.0
 MAX_LISTEN_SECONDS = 120.0
 MAX_INBOX_WAIT_SECONDS = 120.0
 MUTED_FLUSH_GRACE_SECONDS = 2.5
+FINAL_TRANSCRIPT_GRACE_SECONDS = 3.0
 
 
 def cleanup_temp(max_age_seconds: float = 3600.0) -> None:
@@ -100,9 +101,15 @@ def inbox(timeout_seconds: float = 0.0, consume: bool = True,
 
 def _wait_for_message(timeout_seconds: float, stop_check=None,
                       min_created_at: float | None = None) -> dict | None:
-    """Wait for and consume one inbox message dict, or return None at the deadline."""
+    """Wait for and consume one inbox message dict, or return None at the deadline.
+
+    The silence timeout is extended while a fresh live partial shows the user is
+    still speaking, and for FINAL_TRANSCRIPT_GRACE_SECONDS after speech ends so
+    a long utterance does not time out just before its final transcript queues.
+    """
     deadline = time.monotonic() + timeout_seconds
     muted_deadline: float | None = None
+    last_live_at: float | None = None
     while True:
         reason = winproc.stop_reason(stop_check)
         if reason:
@@ -112,6 +119,9 @@ def _wait_for_message(timeout_seconds: float, stop_check=None,
         if messages:
             return messages[0]
         now = time.monotonic()
+        live_active = voice_store.read_live() is not None
+        if live_active:
+            last_live_at = now
         if control_state.MIC_STATE.is_muted():
             if muted_deadline is None:
                 muted_deadline = min(deadline, now + MUTED_FLUSH_GRACE_SECONDS)
@@ -120,7 +130,13 @@ def _wait_for_message(timeout_seconds: float, stop_check=None,
         else:
             muted_deadline = None
         if now >= deadline:
-            return None
+            if live_active:
+                deadline = now + 0.5
+            elif (last_live_at is not None
+                  and now - last_live_at < FINAL_TRANSCRIPT_GRACE_SECONDS):
+                deadline = now + 0.25
+            else:
+                return None
         time.sleep(0.05)
 
 

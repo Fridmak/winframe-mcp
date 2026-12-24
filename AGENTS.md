@@ -28,7 +28,10 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   first returns unconsumed speech from the last 20 s (merged) or waits while a
   live partial shows the user is still speaking, without speaking `say`;
   otherwise it speaks optional `say` and waits for the next complete utterance.
-  Keep `timeout_seconds` 8-15 in dialogue and avoid 30 s waits. Use
+  Keep `timeout_seconds` 8-15 in dialogue and avoid 30 s waits. The silence
+  deadline pauses while a fresh live partial shows the user is still speaking
+  (including barge-in) and keeps a short grace for the final transcript, so
+  long utterances do not time out mid-sentence. Use
   `voice_inbox` between long desktop task steps, to peek, or to drain older
   entries, and handle queued messages before continuing.
   Natural pauses up to ~1.6 s stay inside one utterance

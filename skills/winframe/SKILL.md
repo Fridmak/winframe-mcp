@@ -88,7 +88,10 @@ Dialogue timing rules:
 
 - Use `timeout_seconds` of **8–15 s** (default 15, allowed 3–120) in live
   dialogue. Do **not** pass 30 s timeouts: if the user is silent, the call
-  waits the full timeout before returning `NO_SPEECH`.
+  waits the full timeout before returning `NO_SPEECH`. The deadline is extended
+  while a fresh live partial shows speech is active (including barge-in), with
+  a short grace for the final transcript, so long utterances do not time out
+  mid-sentence.
 - If `NO_SPEECH` returns, ask once more or stop using voice.
 - Check `TIMING: age_seconds=..., said_at=...` on every `USER_SAID`; large
   `age_seconds` means queued speech from earlier, not a reply to your last

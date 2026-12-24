@@ -178,7 +178,10 @@ workspace's active recording untouched.
    inbox messages from the last 20 s (merged, even while muted) or waits for a
    live partial without speaking `say`, otherwise speaks optional `say` and
    waits for fresh speech from the turn start (barge-in and speech during TTS
-   count). MCP is pull-based, so speech is handled when the agent calls
+   count). The silence deadline is extended while a fresh live partial is
+   active (barge-in publishes partials too) plus `FINAL_TRANSCRIPT_GRACE_SECONDS`
+   for the final transcript, so long utterances never time out mid-speech. MCP
+   is pull-based, so speech is handled when the agent calls
    `voice_turn`/`voice_inbox`/`voice_listen` (MCP cannot interrupt the model
    mid-turn for text generation, only stop its TTS). No audio or transcript
    leaves the PC.
