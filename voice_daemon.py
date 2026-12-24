@@ -301,20 +301,28 @@ def transcribe_job(wav_path: Path, started_at: float) -> None:
     mute; only pause/close/HUD loss cancels the transcription.
     """
     try:
-        if gate_reason():
+        gate = gate_reason()
+        if gate:
+            log_daemon(f"final_transcribe_aborted gate={gate}")
             return
         model = voice_engine.resolve_model()
         language = voice_engine.resolve_language()
         text = voice_engine.transcribe_fast(str(wav_path), model, language,
                                             stop_check=gate_reason)
-        if not text.strip() or gate_reason():
+        if not text.strip():
+            log_daemon("final_transcribe_empty")
+            return
+        gate = gate_reason()
+        if gate:
+            log_daemon(f"final_transcribe_aborted_after gate={gate}")
             return
         voice_store.inbox_add(text, time.time() - started_at)
+        log_daemon(f"final_transcribe_queued chars={len(text)}")
     except (voice_errors.VoiceAborted, voice_errors.NoSpeech,
-            voice_errors.VoiceError):
-        pass
-    except Exception:
-        pass
+            voice_errors.VoiceError) as exc:
+        log_daemon(f"final_transcribe_failed {type(exc).__name__}: {exc}")
+    except Exception as exc:
+        log_daemon(f"final_transcribe_crashed {type(exc).__name__}: {exc}")
     finally:
         try:
             wav_path.unlink()
@@ -335,14 +343,16 @@ def queue_capture_frames(frames: list, started_at: float) -> None:
         os.close(fd)
         wav_path = Path(tmp_name)
         voice_audio.write_wav(wav_path, frames, voice_audio.SAMPLE_RATE)
-    except Exception:
+    except Exception as exc:
         if wav_path is not None:
             try:
                 wav_path.unlink()
             except OSError:
                 pass
+        log_daemon(f"queue_capture_wav_failed {type(exc).__name__}: {exc}")
         return
     if not _TRANSCRIBE_SLOTS.acquire(blocking=False):
+        log_daemon("final_transcribe_slots_full")
         try:
             wav_path.unlink()
         except OSError:
@@ -507,6 +517,7 @@ def barge_in_monitor() -> None:
         return
     invalidate_live()
     if interrupt_sent and captured:
+        log_daemon(f"barge_in_queue frames={len(captured)}")
         queue_capture_frames(captured, started_at)
 
 
