@@ -3,13 +3,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import killswitch
+import control_state
 import lifecycle
+import paths
 
 
 def test_session_registry_register_active_unregister_and_stale_cleanup(tmp_path, monkeypatch):
     sessions_dir = tmp_path / "sessions"
-    monkeypatch.setattr(lifecycle, "SESSIONS_DIR", sessions_dir)
+    monkeypatch.setattr(paths, "SESSIONS_DIR", sessions_dir)
     monkeypatch.setattr(lifecycle, "_process_create_time", lambda pid: 42.0)
     p1 = lifecycle.register_session(101)
     assert p1.exists()
@@ -29,13 +30,15 @@ def test_session_registry_register_active_unregister_and_stale_cleanup(tmp_path,
 def test_close_control_latches_and_clears_runtime_markers(tmp_path, monkeypatch):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
-    monkeypatch.setattr(killswitch, "STATE_DIR", state_dir)
-    state = killswitch.ControlState(state_dir / "control-state.json")
-    monkeypatch.setattr(killswitch, "STATE", state)
     for name in ("hud.json", "activity.json", "voice.json", "voice-mute.json",
                  "voice-rate.json"):
         (state_dir / name).write_text("{}", encoding="utf-8")
-    lifecycle.close_control("test")
+    monkeypatch.setattr(paths, "HUD_PATH", state_dir / "hud.json")
+    monkeypatch.setattr(paths, "ACTIVITY_PATH", state_dir / "activity.json")
+    monkeypatch.setattr(paths, "VOICE_STATE_PATH", state_dir / "voice.json")
+    state = control_state.ControlState(state_dir / "control-state.json")
+    monkeypatch.setattr(control_state, "STATE", state)
+    lifecycle.close_control()
     assert state.is_closed() and state.is_paused()
     assert not (state_dir / "hud.json").exists()
     assert not (state_dir / "activity.json").exists()

@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import pytest
 
 import routing
-from killswitch import ControlState
+from control_state import ControlState
 
 
 # ---------------------------------------------------------------- message packing
@@ -117,7 +117,7 @@ def test_corrupt_state_file_fails_safe_to_paused(tmp_path):
 
 @pytest.fixture
 def server_with_state(tmp_path, monkeypatch):
-    import killswitch as ks
+    import control_state as ks
     import server
     state = ControlState(tmp_path / "state.json")
     monkeypatch.setattr(ks, "STATE", state)

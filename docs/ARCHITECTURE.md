@@ -2,64 +2,67 @@
 
 ## Components
 
-- `server.py` — MCP server `winframe` (32 tools). Loads lazily
-  `uiautomation`, `mss`, `sounddevice`/NumPy (voice), and runs OpenCV/NumPy
-  template matching in a short-lived subprocess (`find_on_screen`). All tools
-  except read-only `control_status` and `voice_status` are wrapped by `_guard`:
-  paused check, HUD-visible gate, fail-safe corner check, error normalization
-  and activity heartbeat. `voice_inbox` returns queued background transcripts
-  with age/timestamp; `voice_listen` waits only for new speech after the call
-  by default (`include_queued=True` consumes the oldest queued item);
-  `voice_listen`/`voice_ask` append `TIMING: age_seconds=..., said_at=...` to
-  `USER_SAID`, so agents can reject stale queued speech as a fresh reply.
+- `server.py` — MCP server `winframe` (32 tools): desktop GUI control,
+  helper overlays and session lifecycle wiring. Loads lazily `uiautomation`,
+  `mss`, and runs OpenCV/NumPy template matching in a short-lived subprocess
+  (`find_on_screen`). All tools except read-only `control_status` and
+  `voice_status` are wrapped by `_guard`: paused check, HUD-visible gate,
+  fail-safe corner check, error normalization and activity heartbeat. Voice
+  tools are defined in `voice_tools.py` and registered onto this server.
+- `paths.py` — single source of runtime file locations under
+  `%LOCALAPPDATA%\winframe`; modules access them through the `paths` module so
+  tests can redirect locations consistently.
+- `control_state.py` — shared persisted state: `ControlState`
+  (`control-state.json`), `MicState` (`voice-mute.json`), `RateState`
+  (`voice-rate.json`), `request_speech_interrupt` (`voice-interrupt.json`) and
+  `clear_runtime_files()`.
+- `winproc.py` — Windows process/mutex helpers: named-mutex context manager,
+  mutex probe, hidden-console subprocess runner with stop checks and timeout
+  termination.
 - `bginput.py` — background routes: UI Automation patterns, posted window
   messages, and a `borrow` fallback that temporarily uses the real input and
   restores the user's cursor/focus.
 - `inputsim.py` — lightweight real input (mouse/Wheel/drag, US virtual-key
   mapping for hotkeys, Unicode `SendInput` text, silent window activation via
   `AttachThreadInput`/`SwitchToThisWindow`). Replaces PyAutoGUI.
-- `overlay.py` — Win32 layered windows rendered with Pillow (3–4x
-  supersampling): per-monitor edge glow, compact task/status HUD with
-  Pause/Resume, Close-access, microphone mute/unmute, stop-speech and
-  slower/faster speech-rate buttons, virtual `AI` cursor. Always visible while
-  the server runs; excluded from screen capture.
-- `killswitch.py` — shared `control-state.json` (`paused`, `closed`),
-  `Ctrl+Alt+K` toggle/reopen, `Ctrl+Alt+Q` close, `Ctrl+Alt+M` microphone mute
-  toggle, `Ctrl+Alt+S` speech interrupt, `MicState` (`voice-mute.json`,
-  missing = unmuted, corrupt = muted), `RateState` (`voice-rate.json`, integer
-  -10..10, missing/corrupt = 0), tray icon; the process stays connected when
-  access is closed.
+- `overlay.py` — Win32 layered-window plumbing and message loop (DIB push,
+  edge-glow windows, virtual `AI` cursor, HUD interaction); all Pillow drawing
+  lives in `overlay_render.py` (HUD card/buttons, edge strips, cursor sprite).
+  HUD is compact with Pause/Resume, Close-access, microphone, stop-speech and
+  slower/faster speech-rate buttons; captured-excluded, topmost, never focused.
+- `overlay_render.py` — pure Pillow rendering for HUD, edge strips and cursor
+  plus HUD voice-line formatting; no Win32 state, easy to test and restyle.
+- `killswitch.py` — global hotkey/tray controller only: `Ctrl+Alt+K`
+  toggle/reopen, `Ctrl+Alt+Q` close, `Ctrl+Alt+M` microphone mute toggle,
+  `Ctrl+Alt+S` speech interrupt; state comes from `control_state.py`.
 - `lifecycle.py` — session registry under `%LOCALAPPDATA%\winframe\sessions`
   (`PID` + process create-time markers), stale-marker cleanup, and
   `close_control()` (latches closed+paused, removes HUD/activity/voice markers).
   Each MCP server registers at start and unregisters in `finally`; when the last
   live session ends, control is released automatically. `release_control` lets
   the agent do the same explicitly before finishing a task.
-- `voice.py` — local voice I/O. `speak` runs Windows SAPI in a short-lived
-  helper process (`voice.py --tts-worker`) under `Local\WinFrameVoiceAudio`.
-  A singleton background listener (`voice.py --daemon`, mutex
-  `Local\WinFrameVoiceDaemon`) records 16 kHz mono audio with trailing-silence
-  detection only while control is active, the HUD is visible and microphone
-  input is unmuted; it transcribes each utterance through `hex transcribe`,
-  deletes its WAV and appends the text to `voice-inbox.json` (newest 20,
-  serialized by `Local\WinFrameVoiceInbox`). While speaking, the listener
-  switches to a barge-in monitor: ~2 s of user speech sets
-  `voice-interrupt.json` (or `Ctrl+Alt+S`/HUD button requests it directly),
-  `speak` terminates the SAPI worker within one monitor tick and raises
-  `VoiceInterrupted`, and the interrupting utterance is still captured and
-  queued. Capture writes a transient `voice.json` `ambient` marker for the HUD
-  (30 s heartbeat) and stops the stream on pause/close/HUD loss/mute.
-  `listen` waits on the inbox; `inbox` drains it; `MicMuted` aborts only
-  listening when the user mutes the microphone and never blocks TTS. Speech
-  already captured before a mute is flushed instead of discarded: `_record_wav`
-  and the barge-in monitor close the mic immediately but keep captured frames,
-  `_daemon_transcribe_job` ignores mute for already captured audio (only
-  pause/close/HUD loss cancel it), and `inbox`/`listen` return such queued
-  messages while muted (waiting up to `MUTED_FLUSH_GRACE_SECONDS` for the
-  in-flight transcription). Short speech fragments heard while TTS plays are
-  held in `_TENTATIVE_CAPTURES` for `TENTATIVE_KEEP_SECONDS` (10 s) and flushed
-  if the user presses microphone mute in that window. `speak` uses the
-  persisted `RateState` when `rate` is None; explicit `rate` overrides once.
+- Voice/audio modules:
+  - `voice_errors.py` — `VoiceError`, `VoiceAborted`, `VoiceInterrupted`,
+    `NoSpeech`, `MicMuted`.
+  - `voice_store.py` — activity marker (`voice.json`), inbox queue persistence
+    under `Local\WinFrameVoiceInbox`, daemon status file, temp-WAV cleanup.
+  - `voice_audio.py` — `sounddevice` capture, VAD utterance recording with
+    `flush_on_mute`, WAV encoding.
+  - `voice_engine.py` — Hex model/language resolution from env/Hex settings,
+    Hex CLI discovery and `transcribe` via `winproc.run_monitored`.
+  - `voice_tts.py` — SAPI helper process (`--tts-worker`), voice listing,
+    `speak` orchestration, audio mutex, rate override/default and manual/barge-in
+    interrupt handling.
+  - `voice_daemon.py` — singleton background listener (`--daemon`, mutex
+    `Local\WinFrameVoiceDaemon`): ambient capture, HUD heartbeat, barge-in
+    monitor, tentative short captures, async transcription jobs into the inbox,
+    stale-version replacement via `voice-daemon.json`.
+  - `voice.py` — thin facade and CLI dispatcher: `inbox`/`listen_message`/
+    `status`/`cleanup_startup`, CLI modes `--tts-worker`, `--tts-voices`,
+    `--daemon`.
+  - `voice_tools.py` — MCP voice tool registration (`voice_say`, `voice_listen`,
+    `voice_inbox`, `voice_ask`, `voice_status`), timing metadata and error
+    mapping, using callbacks for gate/audit/HUD visibility.
 - `safety.py`, `resources.py`, `routing.py` — download/install command filter,
   process-kill safety, launch resource limits, message routing tables.
 - `install/` — installer helper scripts and pinned Windows-MCP 0.9.1 patches.
@@ -92,7 +95,7 @@
   in-flight SAPI utterance; written by barge-in, `Ctrl+Alt+S` or the HUD
   stop-speech button and removed by `speak` when it finishes.
 - `voice-daemon.json` — listener `pid`, `started_at` and `code_mtime` stamp;
-  `ensure_daemon` replaces a running listener whose `voice.py` version changed.
+  `ensure_daemon` replaces a running listener whose voice module code changed.
 - `sessions/session-<pid>.json` — connected MCP server marker (`pid`,
   `create_time`, `started_at`); removed on clean disconnect and stale PIDs are
   cleaned on startup/scan. Closing the last live session calls `close_control`.
@@ -144,12 +147,16 @@ workspace's active recording untouched.
    text generation, only stop its TTS). No audio or transcript leaves the PC.
 8. Microphone mute (`Ctrl+Alt+M` / HUD button) is independent of pause/close:
    it closes the microphone within one ~50 ms block and stops the listener, but
-   speech captured before the mute is still transcribed and queued (the worker
-   ignores mute for already captured audio; only pause/close/HUD loss cancel
-   it). `voice_inbox`/`voice_listen` return that queued speech even while muted;
-   `voice_listen`/`voice_ask` raise `MIC_MUTED` only when nothing queued or
-   captured arrives within a short flush grace. Desktop tools, `voice_say` and
-   queued messages remain available; agents cannot unmute.
+   speech captured before the mute is still transcribed and queued
+   (`voice_audio.record_wav` / `voice_daemon.barge_in_monitor` flush frames and
+   `voice_daemon.transcribe_job` ignores mute for already captured audio; only
+   pause/close/HUD loss cancel it). `voice_inbox`/`voice_listen` return that
+   speech even while muted; `voice_listen`/`voice_ask` raise `MIC_MUTED` only
+   when nothing queued or captured arrives within a short flush grace. Desktop
+   tools, `voice_say` and queued messages remain available; agents cannot unmute.
+   Short fragments heard while TTS plays stay in `TENTATIVE_CAPTURES` for 10 s
+   and are flushed on mute. `voice_tts.speak` uses persisted `RateState` when
+   `rate` is None; an explicit rate overrides once.
 9. An agent must not leave control open when it disconnects: `release_control`
    latches closed+paused and hides HUD/glow/cursor, and the last MCP session to
    unregister triggers the same close automatically. Only the user can reopen

@@ -14,9 +14,8 @@ from pathlib import Path
 
 import psutil
 
-import killswitch
-
-SESSIONS_DIR = killswitch.STATE_DIR / "sessions"
+import control_state
+import paths
 
 
 def _process_create_time(pid: int) -> float:
@@ -27,7 +26,7 @@ def _process_create_time(pid: int) -> float:
 
 
 def _session_path(pid: int | None = None) -> Path:
-    return SESSIONS_DIR / f"session-{os.getpid() if pid is None else int(pid)}.json"
+    return paths.SESSIONS_DIR / f"session-{os.getpid() if pid is None else int(pid)}.json"
 
 
 def _read_session(path: Path) -> dict | None:
@@ -58,10 +57,10 @@ def _is_live_session(data: dict) -> bool:
 def cleanup_stale_sessions() -> None:
     """Delete marker files whose PID/create_time no longer matches a live process."""
     try:
-        paths = list(SESSIONS_DIR.glob("session-*.json"))
+        session_paths = list(paths.SESSIONS_DIR.glob("session-*.json"))
     except OSError:
         return
-    for path in paths:
+    for path in session_paths:
         data = _read_session(path)
         if data is None or not _is_live_session(data):
             try:
@@ -73,7 +72,7 @@ def cleanup_stale_sessions() -> None:
 def register_session(pid: int | None = None) -> Path:
     """Register this server process and return its marker path."""
     target_pid = os.getpid() if pid is None else int(pid)
-    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    paths.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     cleanup_stale_sessions()
     path = _session_path(target_pid)
     data = {
@@ -90,11 +89,11 @@ def register_session(pid: int | None = None) -> Path:
 def active_sessions() -> list[int]:
     """Return live registered server PIDs, removing stale marker files."""
     try:
-        paths = list(SESSIONS_DIR.glob("session-*.json"))
+        session_paths = list(paths.SESSIONS_DIR.glob("session-*.json"))
     except OSError:
         return []
     active: list[int] = []
-    for path in paths:
+    for path in session_paths:
         data = _read_session(path)
         if data is not None and _is_live_session(data):
             active.append(int(data["pid"]))
@@ -116,12 +115,12 @@ def unregister_session(pid: int | None = None) -> bool:
     return not active_sessions()
 
 
-def close_control(reason: str = "agent_finished") -> None:
+def close_control() -> None:
     """Latch desktop control closed+paused and remove HUD/voice runtime markers.
 
     The overlay hides itself when it sees the closed state; existing TTS and
     microphone capture stop through their normal stop checks. Only the user can
     reopen access (Ctrl+Alt+K, tray icon or the access-request dialog).
     """
-    killswitch.STATE.close_access()
-    killswitch.clear_runtime_files()
+    control_state.STATE.close_access()
+    control_state.clear_runtime_files()

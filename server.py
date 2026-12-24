@@ -46,14 +46,19 @@ from PIL import ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bginput  # noqa: E402
+import control_state  # noqa: E402
 import inputsim  # noqa: E402
 import killswitch  # noqa: E402
 import lifecycle  # noqa: E402
 import overlay  # noqa: E402
+import paths  # noqa: E402
 import resources  # noqa: E402
 import routing  # noqa: E402
 import safety  # noqa: E402
-import voice as voice_io  # noqa: E402
+import voice  # noqa: E402
+import voice_daemon  # noqa: E402
+import voice_store  # noqa: E402
+import voice_tools  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 LOG_PATH = HERE / "actions.log"
@@ -119,7 +124,7 @@ class _CursorProxy:
 
     def move_to(self, x: int, y: int) -> None:
         try:
-            path = killswitch.STATE_DIR / "cursor.json"
+            path = paths.STATE_DIR / "cursor.json"
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps({"x": int(x), "y": int(y), "updated_at": time.time()}),
@@ -333,7 +338,7 @@ def _touch_activity() -> None:
                 target_title = win32gui.GetWindowText(h)[:120]
             except win32gui.error:
                 pass
-        path = killswitch.STATE_DIR / "activity.json"
+        path = paths.STATE_DIR / "activity.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"updated_at": time.time(), "target": target_title}
         tmp = path.with_suffix(".tmp")
@@ -383,12 +388,12 @@ _access_request_lock = threading.Lock()
 
 def _request_access(tool: str) -> bool:
     """Ask the user (topmost Yes/No dialog, default No) to reopen closed access."""
-    if not killswitch.STATE.is_closed():
+    if not control_state.STATE.is_closed():
         return True
     if not _access_request_lock.acquire(blocking=False):
         return False  # another access request is already pending
     try:
-        if not killswitch.STATE.is_closed():
+        if not control_state.STATE.is_closed():
             return True
         if _confirm_pending.is_set():
             return False
@@ -403,7 +408,7 @@ def _request_access(tool: str) -> bool:
         if not approved:
             _audit("ACCESS_DENIED", tool=tool)
             return False
-        killswitch.STATE.reopen()
+        control_state.STATE.reopen()
         _audit("ACCESS_GRANTED", tool=tool)
         _wait_hud_visible(2.0)
         _ensure_voice_daemon()
@@ -429,16 +434,16 @@ def _wait_hud_visible(timeout: float = 1.5) -> bool:
 
 def _ensure_voice_daemon() -> None:
     try:
-        voice_io.ensure_daemon()
+        voice_daemon.ensure_daemon()
     except Exception:
         pass
 
 
 def _voice_stop_reason() -> str | None:
     """Why an in-flight voice action must stop now, or None while it may continue."""
-    if killswitch.STATE.is_closed():
+    if control_state.STATE.is_closed():
         return "access closed by the user"
-    if killswitch.STATE.is_paused():
+    if control_state.STATE.is_paused():
         return "paused by the user"
     if _confirm_pending.is_set():
         return "a permission dialog is open"
@@ -448,7 +453,7 @@ def _voice_stop_reason() -> str | None:
 
 
 def _blocked_reason(tool: str) -> str | None:
-    if killswitch.STATE.is_paused():
+    if control_state.STATE.is_paused():
         _audit("PAUSED_REFUSAL", tool=tool)
         return PAUSED_MSG
     if _confirm_pending.is_set():
@@ -470,7 +475,7 @@ def _guard(fn, as_list: bool = False):
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        if _MAIN_STARTED and fn.__name__ != "control_status" and killswitch.STATE.is_closed():
+        if _MAIN_STARTED and fn.__name__ != "control_status" and control_state.STATE.is_closed():
             if not _request_access(fn.__name__):
                 _audit("ACCESS_REFUSAL", tool=fn.__name__)
                 return [ACCESS_DENIED_MSG] if as_list else ACCESS_DENIED_MSG
@@ -1479,20 +1484,20 @@ def control_status() -> str:
     """Whether Claude's control is ACTIVE or PAUSED by the user's kill switch, plus
     Claude's target window and cursor. Works even while paused. There is
     deliberately no tool to resume: only the user can (Ctrl+Alt+K or tray icon)."""
-    paused = killswitch.STATE.is_paused()
+    paused = control_state.STATE.is_paused()
     h = _TARGET["hwnd"]
     return json.dumps({
         "control": "PAUSED" if paused else "ACTIVE",
-        "access_closed": killswitch.STATE.is_closed(),
+        "access_closed": control_state.STATE.is_closed(),
         "kill_switch": "Ctrl+Alt+K pause/resume (or reopen closed); Ctrl+Alt+Q close access/hide HUD (user only)",
         "target_window": _title(h) if h and win32gui.IsWindow(h) else None,
         "user_cursor": list(win32api.GetCursorPos()),
         "hud_visible": _hud_visible(),
         "claude_cursor_overlay": _overlay_window_matches("WinFrameHud", visible_only=False),
         "overlay_hidden_from_screenshots": _overlay_window_matches("WinFrameHud", visible_only=False),
-        "microphone_muted": killswitch.MIC_STATE.is_muted(),
-        "tts_rate": killswitch.RATE_STATE.get(),
-        "voice_activity": voice_io.read_state(),
+        "microphone_muted": control_state.MIC_STATE.is_muted(),
+        "tts_rate": control_state.RATE_STATE.get(),
+        "voice_activity": voice_store.read_activity(),
     }, indent=1)
 
 
@@ -1506,220 +1511,27 @@ def release_control() -> str:
     tool refuses until the USER reopens access (Ctrl+Alt+K, tray icon or the next
     tool's Yes/No access dialog). Safe to call while paused or already closed.
     Returns "CONTROL_CLOSED: ..." in all cases; never reopens access yourself."""
-    already = killswitch.STATE.is_closed() and killswitch.STATE.is_paused()
-    lifecycle.close_control("agent_release")
+    already = control_state.STATE.is_closed() and control_state.STATE.is_paused()
+    lifecycle.close_control()
     _audit("CONTROL_RELEASED", reason="agent_release", already_closed=already)
     return ("CONTROL_CLOSED: HUD/glow hidden and access latched closed+paused. "
             "The screen is free; only the user can reopen with Ctrl+Alt+K, tray "
             "icon or an access dialog.")
 
 
-def _voice_call(action: str, fn) -> str:
-    try:
-        return fn()
-    except voice_io.VoiceInterrupted:
-        _audit("VOICE_INTERRUPTED", action=action)
-        return ("VOICE_INTERRUPTED: the user started speaking, so playback stopped. "
-                "Call voice_inbox or voice_listen to read what the user said, then "
-                "respond to it.")
-    except voice_io.MicMuted:
-        _audit("VOICE_MIC_MUTED", action=action)
-        return ("MIC_MUTED: the user muted microphone input (HUD microphone button or "
-                "Ctrl+Alt+M). Do not listen or ask spoken questions; continue without "
-                "listening, use voice_say if speech is still appropriate, or wait for "
-                "the user to unmute.")
-    except voice_io.VoiceAborted as exc:
-        _audit("VOICE_ABORTED", action=action, reason=exc.reason)
-        return (f"VOICE_ABORTED: {exc.reason}. Audio stopped and microphone released. "
-                "Stop and wait for the user.")
-    except voice_io.NoSpeech:
-        _audit("VOICE_NO_SPEECH", action=action)
-        return ("NO_SPEECH: no speech was detected before the timeout. "
-                "Ask the user again or continue without voice.")
-    except voice_io.VoiceError as exc:
-        _audit("VOICE_ERROR", action=action, error=str(exc)[:240])
-        return f"error: {exc}"
-
-
-def _voice_say_impl(text: str, voice_name: str = "", rate: int | None = None) -> str:
-    normalized = (text or "").strip()
-    effective_rate = killswitch.RATE_STATE.get() if rate is None else rate
-    voice_io.speak(normalized, voice=voice_name or None, rate=rate,
-                   stop_check=_voice_stop_reason)
-    _audit("VOICE_SAY", chars=len(normalized), rate=effective_rate)
-    return f"SPOKEN: {normalized[:160]}"
-
-
-def _voice_timing(created_at) -> tuple[float, str]:
-    try:
-        created = float(created_at or 0)
-    except (TypeError, ValueError):
-        created = 0.0
-    age = max(0.0, time.time() - created) if created > 0 else 0.0
-    try:
-        said_at = (datetime.fromtimestamp(created).astimezone().isoformat(timespec="seconds")
-                   if created > 0 else "unknown")
-    except (OSError, OverflowError, ValueError):
-        said_at = "unknown"
-    return age, said_at
-
-
-def _format_voice_message(message: dict, action: str) -> str:
-    text = str(message.get("text") or "")
-    age, said_at = _voice_timing(message.get("created_at"))
-    _audit("VOICE_LISTEN", action=action, chars=len(text),
-           age_seconds=round(age, 1), said_at=said_at)
-    return (f"USER_SAID: {text}\n"
-            f"TIMING: age_seconds={age:.1f}, said_at={said_at}")
-
-
-def _voice_listen_impl(timeout_seconds: float = 20.0,
-                       min_created_at: float | None = None,
-                       action: str = "listen") -> str:
-    message = voice_io.listen_message(
-        timeout_seconds=timeout_seconds, stop_check=_voice_stop_reason,
-        min_created_at=min_created_at,
-    )
-    return _format_voice_message(message, action)
-
-
-@mcp.tool()
-@_guard
-def voice_say(text: str, voice: str = "", rate: int | None = None) -> str:
-    """Speak text aloud once through the local Windows SAPI voice (blocks until done).
-
-    text: plain text to speak, 1-1500 characters. voice: optional case-insensitive
-    SAPI voice description fragment from voice_status `tts_voices`; an empty or
-    unmatched fragment uses the Russian SAPI voice when installed, otherwise the
-    system default. rate: optional integer -10..10 (0 normal; negative slower,
-    positive faster); omit to use the user's persisted HUD speech-rate setting
-    (default 0, shown in voice_status.tts_rate).
-    Returns "SPOKEN: <preview>", "VOICE_INTERRUPTED: ..." when playback stops
-    because the user started speaking for ~2 s or pressed the stop button/hotkey
-    (call voice_inbox/voice_listen to read the interrupting speech),
-    "VOICE_ABORTED: ..." if the user pauses/closes access or hides the HUD
-    during playback, or "error: ...". Audio stays local and does not change
-    focus or clipboard. Works even while microphone input is muted. Prefer
-    voice_ask for spoken questions."""
-    return _voice_call("say", lambda: _voice_say_impl(text, voice, rate))
-
-
-@mcp.tool()
-@_guard
-def voice_listen(timeout_seconds: float = 20.0, include_queued: bool = False) -> str:
-    """Wait for and consume a NEW utterance captured by the background listener.
-
-    timeout_seconds: total wait for fresh speech, 3..120 (default 20). By default
-    only speech captured after this call is returned; older queued messages stay
-    in the inbox for voice_inbox, so stale words are not mistaken for a reply.
-    include_queued=True instead returns the oldest queued message immediately
-    when one exists. While control is active, the HUD is visible and the
-    microphone is enabled, the background listener continuously transcribes
-    speech with the local Hex app and queues it; speech captured just before a
-    microphone mute is still delivered.
-    Returns "USER_SAID: <transcript>\\nTIMING: age_seconds=..., said_at=...",
-    "NO_SPEECH: ..." on timeout, "VOICE_ABORTED: ..." if paused/closed/HUD
-    hidden, "MIC_MUTED: ..." when muted with nothing queued/captured, or
-    "error: ...". Check age_seconds before treating speech as a fresh reply."""
-    since = None if include_queued else time.time()
-    return _voice_call("listen", lambda: _voice_listen_impl(
-        timeout_seconds, min_created_at=since))
-
-
-@mcp.tool()
-@_guard
-def voice_inbox(timeout_seconds: float = 0.0, consume: bool = True) -> str:
-    """Return speech the user said earlier that was queued by the background listener.
-
-    Call this at the start of a voice turn, between long task steps, and before
-    ending your reply: the background listener captures and transcribes speech
-    even while you are busy or another tool is running. timeout_seconds (0..120,
-    default 0) optionally waits for at least one message. consume=True (default)
-    removes returned messages from the shared inbox; consume=False peeks.
-    Returns JSON {"messages": [{"text": ..., "age_seconds": ..., "said_at": ...}],
-    "microphone_muted": bool}; an empty list means nothing was said. age_seconds
-    tells how long ago the user spoke (large values are old queued speech, not an
-    immediate reply). Works with already queued messages even while the
-    microphone is muted. Returns "VOICE_ABORTED: ..." if paused/closed/HUD hidden
-    during a wait, or "error: ..."."""
-    def run() -> str:
-        messages = voice_io.inbox(timeout_seconds=timeout_seconds, consume=consume,
-                                  stop_check=_voice_stop_reason)
-        queued = []
-        for message in messages:
-            age, said_at = _voice_timing(message.get("created_at"))
-            queued.append({
-                "text": message.get("text", ""),
-                "age_seconds": round(age, 1),
-                "said_at": said_at,
-            })
-        _audit("VOICE_INBOX", count=len(queued), consume=bool(consume))
-        return json.dumps({"messages": queued,
-                           "microphone_muted": killswitch.MIC_STATE.is_muted()},
-                          ensure_ascii=False)
-
-    return _voice_call("inbox", run)
-
-
-@mcp.tool()
-@_guard
-def voice_ask(text: str, timeout_seconds: float = 20.0,
-              voice: str = "", rate: int | None = None) -> str:
-    """Speak a question aloud, then wait for the user's fresh spoken reply.
-
-    Convenience wrapper around voice_say + a short echo cooldown + voice_listen.
-    text: brief question (1-1500 chars), one question at a time. voice/rate are
-    passed to SAPI (rate None uses the user's persisted HUD speech-rate setting);
-    timeout_seconds (3..120, default 20) bounds waiting for the
-    reply after the question finishes. Older already-queued messages are ignored
-    (read them separately with voice_inbox).
-    Returns the same outcomes as voice_listen ("USER_SAID: ...\\nTIMING: ...",
-    "NO_SPEECH: ...", "VOICE_ABORTED: ...", "MIC_MUTED: ...", "error: ..."); if
-    the microphone is muted before the call, nothing is spoken and voice_ask
-    returns "MIC_MUTED: ...". If the user starts speaking over the question
-    (barge-in), playback stops and the interrupting speech is returned as
-    "USER_SAID: ..." with fresh timing once uttered. If VOICE_ABORTED occurs
-    before listening, no reply is awaited. Keep spoken replies short and
-    conversational."""
-    def run() -> str:
-        if killswitch.MIC_STATE.is_muted():
-            raise voice_io.MicMuted()
-        started_at = time.time()
-        try:
-            _voice_say_impl(text, voice, rate)
-        except voice_io.VoiceInterrupted as exc:
-            _audit("VOICE_INTERRUPTED", action="ask", source=exc.source)
-            if exc.source != "barge_in":
-                raise
-            return _voice_listen_impl(timeout_seconds, min_created_at=started_at,
-                                      action="ask")
-        stop = _voice_stop_reason()
-        if stop:
-            raise voice_io.VoiceAborted(stop)
-        time.sleep(0.25)
-        stop = _voice_stop_reason()
-        if stop:
-            raise voice_io.VoiceAborted(stop)
-        return _voice_listen_impl(timeout_seconds, min_created_at=time.time(),
-                                  action="ask")
-
-    return _voice_call("ask", run)
-
-
-@mcp.tool()
-def voice_status() -> str:
-    """Report local voice setup without using the microphone or speakers (read-only).
-
-    Returns JSON with Hex CLI/version, selected STT model/language, SAPI voices,
-    default microphone/output, audio-busy/activity flags, and control state. Works
-    even while paused or access-closed so the user/agent can troubleshoot setup."""
-    data = voice_io.status()
-    data["control_paused"] = killswitch.STATE.is_paused()
-    data["access_closed"] = killswitch.STATE.is_closed()
-    data["microphone_muted"] = killswitch.MIC_STATE.is_muted()
-    data["tts_rate"] = killswitch.RATE_STATE.get()
-    data["hud_visible"] = _hud_visible()
-    return json.dumps(data, ensure_ascii=False, indent=1)
+_VOICE_TOOLS = voice_tools.register_voice_tools(
+    mcp, _guard,
+    voice_tools.VoiceToolContext(
+        stop_reason=lambda: _voice_stop_reason(),
+        audit=lambda *args, **kwargs: _audit(*args, **kwargs),
+        hud_visible=lambda: _hud_visible(),
+    ),
+)
+voice_say = _VOICE_TOOLS["voice_say"]
+voice_listen = _VOICE_TOOLS["voice_listen"]
+voice_inbox = _VOICE_TOOLS["voice_inbox"]
+voice_ask = _VOICE_TOOLS["voice_ask"]
+voice_status = _VOICE_TOOLS["voice_status"]
 
 
 @mcp.tool()
@@ -1739,9 +1551,9 @@ def update_hud(
     (the HUD itself stays visible). Call this at task start, after each step,
     and with clear=True when done.
     """
-    path = killswitch.STATE_DIR / "hud.json"
+    path = paths.STATE_DIR / "hud.json"
     if clear:
-        for target_path in (path, killswitch.STATE_DIR / "activity.json"):
+        for target_path in (path, paths.STATE_DIR / "activity.json"):
             try:
                 target_path.unlink()
             except FileNotFoundError:
@@ -1852,13 +1664,13 @@ if __name__ == "__main__":
     if overlay_owner:
         # Fresh installs have no state file: create it explicitly as ACTIVE so
         # Windows-MCP and the HUD agree there is nothing paused yet.
-        if not killswitch.STATE.path.exists():
-            killswitch.STATE.set_paused(False)
+        if not control_state.STATE.path.exists():
+            control_state.STATE.set_paused(False)
         # A HUD or heartbeat left over from a previous owner must not reappear.
         cleared = False
         for name in ("hud.json", "activity.json", "close.request"):
             try:
-                (killswitch.STATE_DIR / name).unlink()
+                (paths.STATE_DIR / name).unlink()
                 cleared = True
             except FileNotFoundError:
                 pass
@@ -1867,14 +1679,14 @@ if __name__ == "__main__":
                      "voice-mute.tmp", "voice-rate.tmp", "hud.json.tmp",
                      "activity.json.tmp", "hud-pos.json.tmp"):
             try:
-                (killswitch.STATE_DIR / name).unlink()
+                (paths.STATE_DIR / name).unlink()
             except FileNotFoundError:
                 pass
-        voice_io.cleanup_startup()
+        voice.cleanup_startup()
         if cleared:
             _audit("HUD_STALE_CLEARED")
     _audit("server_start", pid=os.getpid(), protected=sorted(PROTECTED_PIDS),
-           paused=killswitch.STATE.is_paused(), overlay_owner=overlay_owner)
+           paused=control_state.STATE.is_paused(), overlay_owner=overlay_owner)
     def _on_kill_switch(paused: bool) -> None:
         _audit("KILL_SWITCH", paused=paused)
         if not paused:
@@ -1894,7 +1706,7 @@ if __name__ == "__main__":
         try:
             last_session = lifecycle.unregister_session()
             if last_session:
-                lifecycle.close_control("last_session_disconnected")
+                lifecycle.close_control()
                 _audit("CONTROL_RELEASED", reason="last_session_disconnected")
             else:
                 _audit("SESSION_END", pid=os.getpid())

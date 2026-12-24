@@ -56,7 +56,9 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 
 - `pytest` must stay green; tests live in `tests/`. Voice tests use a fake
   audio stream and never open real microphones or speakers.
-- `voice.py` reuses the installed Hex CLI for STT and a short-lived SAPI worker
-  for TTS; `sounddevice` is pinned in `requirements.txt`.
+- `voice_daemon.py` reuses installed Hex CLI for STT and `voice_tts.py` runs a
+  short-lived SAPI worker for TTS; `sounddevice` is pinned in
+  `requirements.txt`. Modules access runtime paths through `paths` and shared
+  state through `control_state` rather than importing each other's globals.
 - Windows-MCP patches are version-pinned to 0.9.1 in
   `install/apply_windows_mcp_patch.py`; keep idempotency.
