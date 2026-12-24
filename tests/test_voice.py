@@ -475,6 +475,7 @@ def test_silero_worker_request_aborts_and_terminates_helper(
         encoding="utf-8")
     monkeypatch.setattr(voice_backends, "venv_python", lambda: Path(sys.executable))
     monkeypatch.setattr(voice_backends, "SYNTH_WORKER_SCRIPT", script)
+    monkeypatch.setattr(voice_backends, "SYNTH_STOP_GRACE_SECONDS", 0.05)
     client = voice_backends._SileroWorkerClient()
     calls = {"count": 0}
 
@@ -485,6 +486,40 @@ def test_silero_worker_request_aborts_and_terminates_helper(
     with pytest.raises(voice_errors.VoiceAborted, match="paused by the user"):
         client.request({"cmd": "warmup"}, stop_check=stop_check, timeout=5)
     assert client._proc is None
+
+
+def test_silero_worker_request_stop_keeps_warm_helper_when_idle(
+        voice_env, monkeypatch):
+    _install_fake_silero()
+    script = voice_env / "brief_synth_worker.py"
+    script.write_text(
+        "import json, sys, time\n"
+        "for raw in sys.stdin.buffer:\n"
+        "    if not raw.strip():\n"
+        "        continue\n"
+        "    time.sleep(0.12)\n"
+        "    sys.stdout.write(json.dumps({'ok': True}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8")
+    monkeypatch.setattr(voice_backends, "venv_python", lambda: Path(sys.executable))
+    monkeypatch.setattr(voice_backends, "SYNTH_WORKER_SCRIPT", script)
+    client = voice_backends._SileroWorkerClient()
+    calls = {"count": 0}
+
+    def stop_check():
+        calls["count"] += 1
+        return "manual stop" if calls["count"] >= 3 else None
+
+    try:
+        with pytest.raises(voice_errors.VoiceAborted, match="manual stop"):
+            client.request({"cmd": "warmup"}, stop_check=stop_check, timeout=2)
+        proc = client._proc
+        assert proc is not None and proc.poll() is None
+        pid = proc.pid
+        assert client.request({"cmd": "warmup"}, timeout=2) == {"ok": True}
+        assert client._proc is not None and client._proc.pid == pid
+    finally:
+        client.shutdown()
 
 
 def test_play_wav_stops_on_stop_check(voice_env, monkeypatch):

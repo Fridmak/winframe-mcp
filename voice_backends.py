@@ -291,6 +291,7 @@ def synthesize_silero(text: str, voice: str, rate: int, out_wav: Path) -> None:
 
 
 SYNTH_WORKER_POLL_SECONDS = 0.05
+SYNTH_STOP_GRACE_SECONDS = 1.0
 
 
 class _SileroWorkerClient:
@@ -430,25 +431,38 @@ class _SileroWorkerClient:
                     f"Silero synthesis failed: helper write failed: {exc}{suffix}"
                 ) from exc
             deadline = time.monotonic() + float(timeout)
+            stop_reason: str | None = None
+            stop_grace_deadline: float | None = None
             while True:
                 reason = winproc.stop_reason(stop_check)
-                if reason:
+                if reason and stop_reason is None:
+                    stop_reason = reason
+                    stop_grace_deadline = (time.monotonic()
+                                           + SYNTH_STOP_GRACE_SECONDS)
+                if (stop_grace_deadline is not None
+                        and time.monotonic() >= stop_grace_deadline):
                     self._stop_unlocked()
-                    raise voice_errors.VoiceAborted(reason)
+                    raise voice_errors.VoiceAborted(stop_reason or "stopped")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self._stop_unlocked()
                     raise voice_errors.VoiceError(
                         f"Silero synthesis timed out after {timeout:g} s")
+                wait_timeout = min(SYNTH_WORKER_POLL_SECONDS, remaining)
+                if stop_grace_deadline is not None:
+                    wait_timeout = min(
+                        wait_timeout,
+                        max(0.0, stop_grace_deadline - time.monotonic()))
                 try:
-                    line = lines.get(
-                        timeout=min(SYNTH_WORKER_POLL_SECONDS, remaining))
+                    line = lines.get(timeout=wait_timeout)
                 except queue.Empty:
                     continue
                 if line is None:
                     code = proc.poll()
                     detail = self._diagnostics_unlocked()
                     self._stop_unlocked()
+                    if stop_reason is not None:
+                        raise voice_errors.VoiceAborted(stop_reason)
                     message = (f"Silero synthesis failed: helper exited with "
                                f"code {code}")
                     if detail:
@@ -460,6 +474,8 @@ class _SileroWorkerClient:
                     continue
                 if not isinstance(response, dict):
                     continue
+                if stop_reason is not None:
+                    raise voice_errors.VoiceAborted(stop_reason)
                 if response.get("ok"):
                     return response
                 error = str(response.get("error") or "unknown error")[:500]
