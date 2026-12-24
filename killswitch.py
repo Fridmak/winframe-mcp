@@ -84,6 +84,7 @@ class ControlState:
 
 STATE = ControlState()
 MIC_STATE_PATH = STATE_DIR / "voice-mute.json"
+RATE_STATE_PATH = STATE_DIR / "voice-rate.json"
 SPEECH_INTERRUPT_PATH = STATE_DIR / "voice-interrupt.json"
 
 
@@ -153,6 +154,58 @@ class MicState:
 
 
 MIC_STATE = MicState()
+
+
+class RateState:
+    """Persistent SAPI speech rate setting shared by the HUD and voice tools.
+
+    The rate is an integer from -10 (slowest) to 10 (fastest), with 0 normal.
+    A missing or corrupt file falls back to 0. Toggled only by the user via the
+    HUD speed buttons; voice_say/voice_ask use it unless an explicit rate is given.
+    """
+
+    def __init__(self, path: Path = RATE_STATE_PATH):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._cache: tuple[float, int] | None = None
+
+    def _read(self) -> int:
+        try:
+            mtime = self.path.stat().st_mtime
+        except FileNotFoundError:
+            return 0
+        if self._cache and self._cache[0] == mtime:
+            return self._cache[1]
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            rate = max(-10, min(10, int(data["rate"])))
+        except (OSError, ValueError, KeyError, TypeError):
+            rate = 0
+        self._cache = (mtime, rate)
+        return rate
+
+    def get(self) -> int:
+        """Return the persisted speech rate, 0 when unset or unreadable."""
+        return self._read()
+
+    def set(self, rate: int) -> int:
+        """Persist a clamped speech rate (-10..10) and return the stored value."""
+        value = max(-10, min(10, int(rate)))
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"rate": value, "changed_at": time.time()}),
+                           encoding="utf-8")
+            os.replace(tmp, self.path)
+            self._cache = None
+        return value
+
+    def adjust(self, delta: int) -> int:
+        """Change the speech rate by delta (clamped) and return the new value."""
+        return self.set(self._read() + int(delta))
+
+
+RATE_STATE = RateState()
 
 
 def clear_runtime_files() -> None:

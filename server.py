@@ -297,6 +297,11 @@ VOICE (optional local speech):
     `VOICE_INTERRUPTED: ...`, so call voice_inbox/voice_listen to read what the
     user said and respond to it. The user can also stop speech immediately with
     the HUD "Прервать речь" button or Ctrl+Alt+S.
+  * The HUD "Медленнее"/"Быстрее" buttons adjust the user's persisted speech
+    rate (-10..10, default 0 = normal); the current value is shown on the HUD
+    and in voice_status.voice_say/voice_ask use that setting when `rate` is
+    omitted; do not override it unless the user explicitly asks to speak faster
+    or slower for this call.
 """
 
 mcp = MCPServer("winframe", instructions=INSTRUCTIONS, version="1.0.0")
@@ -1475,6 +1480,7 @@ def control_status() -> str:
         "claude_cursor_overlay": _overlay_window_matches("WinFrameHud", visible_only=False),
         "overlay_hidden_from_screenshots": _overlay_window_matches("WinFrameHud", visible_only=False),
         "microphone_muted": killswitch.MIC_STATE.is_muted(),
+        "tts_rate": killswitch.RATE_STATE.get(),
         "voice_activity": voice_io.read_state(),
     }, indent=1)
 
@@ -1506,11 +1512,12 @@ def _voice_call(action: str, fn) -> str:
         return f"error: {exc}"
 
 
-def _voice_say_impl(text: str, voice_name: str = "", rate: int = 0) -> str:
+def _voice_say_impl(text: str, voice_name: str = "", rate: int | None = None) -> str:
     normalized = (text or "").strip()
+    effective_rate = killswitch.RATE_STATE.get() if rate is None else rate
     voice_io.speak(normalized, voice=voice_name or None, rate=rate,
                    stop_check=_voice_stop_reason)
-    _audit("VOICE_SAY", chars=len(normalized))
+    _audit("VOICE_SAY", chars=len(normalized), rate=effective_rate)
     return f"SPOKEN: {normalized[:160]}"
 
 
@@ -1549,14 +1556,15 @@ def _voice_listen_impl(timeout_seconds: float = 20.0,
 
 @mcp.tool()
 @_guard
-def voice_say(text: str, voice: str = "", rate: int = 0) -> str:
+def voice_say(text: str, voice: str = "", rate: int | None = None) -> str:
     """Speak text aloud once through the local Windows SAPI voice (blocks until done).
 
     text: plain text to speak, 1-1500 characters. voice: optional case-insensitive
     SAPI voice description fragment from voice_status `tts_voices`; an empty or
     unmatched fragment uses the Russian SAPI voice when installed, otherwise the
-    system default. rate: integer -10..10 (0 normal; negative slower, positive
-    faster).
+    system default. rate: optional integer -10..10 (0 normal; negative slower,
+    positive faster); omit to use the user's persisted HUD speech-rate setting
+    (default 0, shown in voice_status.tts_rate).
     Returns "SPOKEN: <preview>", "VOICE_INTERRUPTED: ..." when playback stops
     because the user started speaking for ~2 s or pressed the stop button/hotkey
     (call voice_inbox/voice_listen to read the interrupting speech),
@@ -1627,12 +1635,13 @@ def voice_inbox(timeout_seconds: float = 0.0, consume: bool = True) -> str:
 @mcp.tool()
 @_guard
 def voice_ask(text: str, timeout_seconds: float = 20.0,
-              voice: str = "", rate: int = 0) -> str:
+              voice: str = "", rate: int | None = None) -> str:
     """Speak a question aloud, then wait for the user's fresh spoken reply.
 
     Convenience wrapper around voice_say + a short echo cooldown + voice_listen.
     text: brief question (1-1500 chars), one question at a time. voice/rate are
-    passed to SAPI; timeout_seconds (3..120, default 20) bounds waiting for the
+    passed to SAPI (rate None uses the user's persisted HUD speech-rate setting);
+    timeout_seconds (3..120, default 20) bounds waiting for the
     reply after the question finishes. Older already-queued messages are ignored
     (read them separately with voice_inbox).
     Returns the same outcomes as voice_listen ("USER_SAID: ...\\nTIMING: ...",
@@ -1679,6 +1688,7 @@ def voice_status() -> str:
     data["control_paused"] = killswitch.STATE.is_paused()
     data["access_closed"] = killswitch.STATE.is_closed()
     data["microphone_muted"] = killswitch.MIC_STATE.is_muted()
+    data["tts_rate"] = killswitch.RATE_STATE.get()
     data["hud_visible"] = _hud_visible()
     return json.dumps(data, ensure_ascii=False, indent=1)
 
@@ -1825,8 +1835,8 @@ if __name__ == "__main__":
                 pass
         # Interrupted atomic writes from a killed process are junk; drop them too.
         for name in ("hud.tmp", "activity.tmp", "hud-pos.tmp", "control-state.tmp",
-                     "voice-mute.tmp", "hud.json.tmp", "activity.json.tmp",
-                     "hud-pos.json.tmp"):
+                     "voice-mute.tmp", "voice-rate.tmp", "hud.json.tmp",
+                     "activity.json.tmp", "hud-pos.json.tmp"):
             try:
                 (killswitch.STATE_DIR / name).unlink()
             except FileNotFoundError:

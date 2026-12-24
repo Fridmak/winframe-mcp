@@ -48,7 +48,10 @@ Two local MCP servers:
   `USER_SAID` result includes `TIMING: age_seconds=..., said_at=...` so stale
   queued speech is not mistaken for a fresh answer; `voice_say` speaks through
   Windows SAPI; `voice_status` reports
-  Hex/model/microphone/daemon/inbox readiness (read-only, works while paused).
+  Hex/model/microphone/daemon/inbox/rate readiness (read-only, works while paused).
+  HUD «Медленнее»/«Быстрее» buttons adjust the persisted speech rate (-10..10,
+  default 0 = normal), shown on the HUD and in `voice_status.tts_rate`;
+  `voice_say`/`voice_ask` use that setting when `rate` is omitted.
   Audio stays on the PC and temporary WAVs are deleted. Pause, close, hidden
   HUD or microphone mute stops capture immediately; the HUD shows `Слушаю…` /
   `Говорю: …`. A separate HUD button and `Ctrl+Alt+M` toggle **only**
@@ -60,6 +63,8 @@ Two local MCP servers:
   Barge-in stops playback after about 2 s of meaningful user speech: `voice_ask`
   returns the interrupting speech, `voice_say` returns `VOICE_INTERRUPTED`, and
   the HUD «Прервать речь» button or `Ctrl+Alt+S` stops speech immediately.
+  Short speech heard while TTS is playing is kept for 10 s; if the user presses
+  microphone mute in that window, it is transcribed and queued too.
 - **`winframe_system`** (8 system tools, patched Windows-MCP 0.9.1): `PowerShell`,
   `FileSystem`, `Registry`, `Process`, `Clipboard`, `Notification`, `Scrape`,
   `ControlStatus`. Built-in Windows-MCP desktop control and GUI tools are
@@ -109,7 +114,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (138 tests).
+4. runs the test suite (143 tests).
 
 ## Requirements
 
@@ -137,7 +142,8 @@ State files live in `%LOCALAPPDATA%\winframe`:
 `control-state.json`, `hud.json`, `activity.json`, `hud-pos.json`, transient
 `voice.json` and `voice-tmp/` (temporary WAVs are deleted after each call and
 stale recordings older than 1 h are cleaned at server startup), persistent
-`voice-mute.json` (user microphone mute), `voice-inbox.json` (shared queue of
+`voice-mute.json` (user microphone mute), `voice-rate.json` (persisted SAPI
+speech rate), `voice-inbox.json` (shared queue of
 up to 20 background transcripts), transient `voice-interrupt.json` (stop
 request) and `voice-daemon.json` (listener pid/code stamp used to replace a
 stale listener after updates), plus tray icons. `actions.log` in the repo

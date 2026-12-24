@@ -58,6 +58,8 @@ MAX_DAEMON_TRANSCRIBERS = 4
 DAEMON_HIDDEN_EXIT_SECONDS = 180.0
 BARGE_IN_SPEECH_SECONDS = 2.0
 MUTED_FLUSH_GRACE_SECONDS = 2.5
+TENTATIVE_KEEP_SECONDS = 10.0
+MAX_TENTATIVE_CAPTURES = 6
 
 _AUDIO_MUTEX_NAME = "Local\\WinFrameVoiceAudio"
 _INBOX_MUTEX_NAME = "Local\\WinFrameVoiceInbox"
@@ -393,6 +395,7 @@ def inbox(timeout_seconds: float = 0.0, consume: bool = True,
 # --------------------------------------------------------------- background daemon
 _DAEMON_TRANSCRIBE_SLOTS = threading.Semaphore(MAX_DAEMON_TRANSCRIBERS)
 _LAST_AMBIENT_HEARTBEAT = 0.0
+_TENTATIVE_CAPTURES: list[dict] = []
 
 
 def _hud_visible() -> bool:
@@ -615,6 +618,68 @@ def _daemon_transcribe_job(wav_path: Path, started_at: float) -> None:
         _DAEMON_TRANSCRIBE_SLOTS.release()
 
 
+def _queue_capture_frames(frames: list, started_at: float) -> None:
+    """Write captured frames to a temp WAV and start an async transcription job."""
+    if not frames:
+        return
+    wav_path: Path | None = None
+    try:
+        TMP_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="voice-", suffix=".wav", dir=str(TMP_DIR))
+        os.close(fd)
+        wav_path = Path(tmp_name)
+        _write_wav(wav_path, frames, SAMPLE_RATE)
+    except Exception:
+        if wav_path is not None:
+            try:
+                wav_path.unlink()
+            except OSError:
+                pass
+        return
+    if not _DAEMON_TRANSCRIBE_SLOTS.acquire(blocking=False):
+        try:
+            wav_path.unlink()
+        except OSError:
+            pass
+        return
+    threading.Thread(target=_daemon_transcribe_job,
+                     args=(wav_path, started_at),
+                     name="voice-transcribe", daemon=True).start()
+
+
+def _prune_tentative_captures() -> None:
+    now = time.time()
+    _TENTATIVE_CAPTURES[:] = [
+        item for item in _TENTATIVE_CAPTURES
+        if now - item["ended_at"] <= TENTATIVE_KEEP_SECONDS
+    ][-MAX_TENTATIVE_CAPTURES:]
+
+
+def _store_tentative_capture(frames: list, started_at: float) -> None:
+    """Remember a short speech fragment heard during TTS in case the user mutes."""
+    if not frames:
+        return
+    _TENTATIVE_CAPTURES.append({
+        "frames": list(frames),
+        "started_at": started_at,
+        "ended_at": time.time(),
+    })
+    _TENTATIVE_CAPTURES[:] = _TENTATIVE_CAPTURES[-MAX_TENTATIVE_CAPTURES:]
+
+
+def _flush_tentative_captures() -> None:
+    """Queue recent tentative fragments when the user mutes after speaking."""
+    _prune_tentative_captures()
+    pending = list(_TENTATIVE_CAPTURES)
+    _TENTATIVE_CAPTURES.clear()
+    for item in pending:
+        _queue_capture_frames(item["frames"], item["started_at"])
+
+
+def _clear_tentative_captures() -> None:
+    _TENTATIVE_CAPTURES.clear()
+
+
 def _daemon_barge_in_monitor() -> None:
     """While TTS plays, listen for ~2 s of user speech and stop playback.
 
@@ -640,7 +705,6 @@ def _daemon_barge_in_monitor() -> None:
     speech_blocks = 0
     silence_frames = 0
     interrupt_sent = False
-    flushed_mute = False
     started_at = 0.0
     try:
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
@@ -648,12 +712,16 @@ def _daemon_barge_in_monitor() -> None:
             while True:
                 control_reason = _daemon_control_reason()
                 if control_reason:
-                    if (control_reason == "microphone muted by the user"
-                            and started and captured):
-                        flushed_mute = True
-                        break
+                    if control_reason == "microphone muted by the user":
+                        if started and captured:
+                            _store_tentative_capture(captured, started_at)
+                        _flush_tentative_captures()
+                    else:
+                        _clear_tentative_captures()
                     return
                 if not interrupt_sent and not audio_lock_busy():
+                    if started and captured:
+                        _store_tentative_capture(captured, started_at)
                     return
                 data, _overflowed = stream.read(BLOCK_FRAMES)
                 x = data[:, 0] if getattr(data, "ndim", 1) > 1 else data
@@ -692,7 +760,9 @@ def _daemon_barge_in_monitor() -> None:
                         break
                     if (not interrupt_sent
                             and silence_frames * block_seconds >= DEFAULT_SILENCE_SECONDS):
-                        # Too short to be an intentional interruption; keep watching.
+                        # Too short to interrupt TTS; remember it briefly in case
+                        # the user finishes and presses microphone mute.
+                        _store_tentative_capture(captured, started_at)
                         started = False
                         speech_run = 0
                         pre_roll.clear()
@@ -703,31 +773,8 @@ def _daemon_barge_in_monitor() -> None:
                             return
     except Exception:
         return
-    if not captured or (not interrupt_sent and not flushed_mute):
-        return
-    wav_path: Path | None = None
-    try:
-        TMP_DIR.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix="voice-", suffix=".wav", dir=str(TMP_DIR))
-        os.close(fd)
-        wav_path = Path(tmp_name)
-        _write_wav(wav_path, captured, SAMPLE_RATE)
-    except Exception:
-        if wav_path is not None:
-            try:
-                wav_path.unlink()
-            except OSError:
-                pass
-        return
-    if not _DAEMON_TRANSCRIBE_SLOTS.acquire(blocking=False):
-        try:
-            wav_path.unlink()
-        except OSError:
-            pass
-        return
-    threading.Thread(target=_daemon_transcribe_job,
-                     args=(wav_path, started_at),
-                     name="voice-transcribe", daemon=True).start()
+    if interrupt_sent and captured:
+        _queue_capture_frames(captured, started_at)
 
 
 def _daemon_loop() -> int:
@@ -745,7 +792,13 @@ def _daemon_loop() -> int:
     try:
         while True:
             now = time.monotonic()
-            if _daemon_control_reason():
+            control_reason = _daemon_control_reason()
+            if control_reason:
+                _prune_tentative_captures()
+                if control_reason == "microphone muted by the user":
+                    _flush_tentative_captures()
+                else:
+                    _clear_tentative_captures()
                 _clear_ambient_state()
                 if _hud_visible():
                     hidden_since = None
@@ -759,6 +812,7 @@ def _daemon_loop() -> int:
             if audio_lock_busy():
                 _clear_ambient_state()
                 _daemon_barge_in_monitor()
+                _prune_tentative_captures()
                 if audio_lock_busy():
                     time.sleep(0.1)
                 continue
@@ -1059,14 +1113,17 @@ def _list_tts_voices() -> list[str]:
             if line.strip()]
 
 
-def speak(text: str, voice: str | None = None, rate: int = 0,
+def speak(text: str, voice: str | None = None, rate: int | None = None,
           stop_check=None) -> None:
     """Speak text aloud through Windows SAPI and block until playback finishes.
 
-    Raises VoiceError for invalid input, a busy audio lock, or SAPI failure.
-    Raises VoiceAborted when stop_check returns a reason before or during
-    playback; the helper process is terminated so playback stops at once.
-    The voice is chosen by case-insensitive description fragment, or defaults to
+    rate: integer -10..10 (0 normal; negative slower, positive faster) or None
+    to use the user's persisted HUD rate setting (default 0). Raises VoiceError
+    for invalid input, a busy audio lock, or SAPI failure. Raises VoiceAborted
+    when stop_check returns a reason before or during playback; the helper
+    process is terminated so playback stops at once. Raises VoiceInterrupted
+    when the user speaks over playback or presses the stop button/hotkey. The
+    voice is chosen by case-insensitive description fragment, or defaults to
     the Russian SAPI voice (falling back to the system default).
     """
     normalized = (text or "").strip()
@@ -1080,12 +1137,15 @@ def speak(text: str, voice: str | None = None, rate: int = 0,
     selected_voice = (voice or "").strip()
     if len(selected_voice) > 80 or any(c in selected_voice for c in "\r\n\x00"):
         raise VoiceError("voice name must be a short single-line SAPI voice description")
-    try:
-        rate_value = int(rate)
-    except (TypeError, ValueError) as exc:
-        raise VoiceError("rate must be an integer from -10 to 10") from exc
-    if not -10 <= rate_value <= 10:
-        raise VoiceError("rate must be an integer from -10 to 10")
+    if rate is None:
+        rate_value = killswitch.RATE_STATE.get()
+    else:
+        try:
+            rate_value = int(rate)
+        except (TypeError, ValueError) as exc:
+            raise VoiceError("rate must be an integer from -10 to 10") from exc
+        if not -10 <= rate_value <= 10:
+            raise VoiceError("rate must be an integer from -10 to 10")
     reason = _stop_reason(stop_check)
     if reason:
         raise VoiceAborted(reason)
@@ -1351,6 +1411,7 @@ def status() -> dict:
         "output_error": None,
         "audio_busy": False,
         "microphone_muted": False,
+        "tts_rate": 0,
         "daemon_running": False,
         "inbox_pending": 0,
         "activity": read_state(),
@@ -1359,6 +1420,10 @@ def status() -> dict:
         result["microphone_muted"] = killswitch.MIC_STATE.is_muted()
     except Exception:
         result["microphone_muted"] = True
+    try:
+        result["tts_rate"] = killswitch.RATE_STATE.get()
+    except Exception:
+        result["tts_rate"] = 0
     try:
         result["daemon_running"] = daemon_running()
         result["inbox_pending"] = inbox_count()

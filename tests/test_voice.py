@@ -32,12 +32,15 @@ def voice_env(tmp_path, monkeypatch):
                         f"Local\\WinFrameDaemonLaunchTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice, "ensure_daemon", lambda: True)
     monkeypatch.setattr(voice, "MUTED_FLUSH_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(voice, "_TENTATIVE_CAPTURES", [])
     monkeypatch.setattr(killswitch, "SPEECH_INTERRUPT_PATH",
                         tmp_path / "voice-interrupt.json")
     monkeypatch.setattr(killswitch, "STATE",
                         killswitch.ControlState(tmp_path / "control-state.json"))
     monkeypatch.setattr(killswitch, "MIC_STATE",
                         killswitch.MicState(tmp_path / "voice-mute.json"))
+    monkeypatch.setattr(killswitch, "RATE_STATE",
+                        killswitch.RateState(tmp_path / "voice-rate.json"))
     return tmp_path
 
 
@@ -177,6 +180,35 @@ def test_audio_lock_is_exclusive_and_released(voice_env):
     assert not voice.audio_lock_busy()
     with voice.audio_lock():
         assert voice.audio_lock_busy()
+
+
+def test_speak_uses_persisted_rate_unless_explicit(voice_env, monkeypatch):
+    seen = []
+
+    def fake_run_tts(text, voice_name, rate, stop_check=None):
+        seen.append(rate)
+
+    monkeypatch.setattr(voice, "_run_tts", fake_run_tts)
+    killswitch.RATE_STATE.set(3)
+    voice.speak("Привет")
+    voice.speak("Привет", rate=-4)
+    assert seen == [3, -4]
+
+
+def test_rate_state_persists_clamps_and_falls_back(tmp_path):
+    path = tmp_path / "voice-rate.json"
+    state = killswitch.RateState(path)
+    assert state.get() == 0
+    assert state.adjust(1) == 1
+    assert killswitch.RateState(path).get() == 1
+    assert state.set(99) == 10
+    assert state.adjust(5) == 10
+    assert state.set(-99) == -10
+    assert state.get() == -10
+    path.write_text("{broken", encoding="utf-8")
+    stamp = time.time() + 5
+    os.utime(path, (stamp, stamp))
+    assert killswitch.RateState(path).get() == 0
 
 
 def test_speak_interrupted_by_user_clears_state(voice_env, monkeypatch):
@@ -456,6 +488,48 @@ def test_daemon_barge_in_interrupts_after_two_seconds_and_queues(voice_env, monk
     assert fake.streams[0].closed
 
 
+def test_daemon_barge_in_short_speech_flushed_on_mute(voice_env, monkeypatch):
+    class InlineThread:
+        def __init__(self, target, args=(), kwargs=None, **kwargs_extra):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    class MuteAtSD(FakeSD):
+        def InputStream(self, **kwargs):
+            stream = super().InputStream(**kwargs)
+            original_read = stream.read
+
+            def read(frames):
+                result = original_read(frames)
+                if self.reads >= 75:
+                    killswitch.MIC_STATE.set_muted(True)
+                return result
+
+            stream.read = read
+            return stream
+
+    fake = MuteAtSD(_blocks([(0.0, 3), (0.03, 12), (0.0, 30),
+                             (0.03, 12), (0.0, 40)]))
+    monkeypatch.setattr(voice, "_sd", lambda: fake)
+    monkeypatch.setattr(voice, "_daemon_control_reason",
+                        lambda: "microphone muted by the user"
+                        if killswitch.MIC_STATE.is_muted() else None)
+    monkeypatch.setattr(voice, "_daemon_gate_reason", lambda: None)
+    monkeypatch.setattr(voice, "resolve_model", lambda: "gigaam_v3")
+    monkeypatch.setattr(voice, "resolve_language", lambda: "ru")
+    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: "короткая фраза")
+    monkeypatch.setattr(voice, "audio_lock_busy", lambda: True)
+    monkeypatch.setattr(voice.threading, "Thread", InlineThread)
+    voice._daemon_barge_in_monitor()
+    assert fake.streams[0].closed
+    assert not killswitch.SPEECH_INTERRUPT_PATH.exists()
+    messages = voice.inbox(timeout_seconds=0)
+    assert [m["text"] for m in messages] == ["короткая фраза", "короткая фраза"]
+
+
 def test_daemon_barge_in_ignores_short_sounds(voice_env, monkeypatch):
     fake = FakeSD(_blocks([(0.0, 3), (0.03, 20), (0.0, 40)]))
     monkeypatch.setattr(voice, "_sd", lambda: fake)
@@ -548,6 +622,8 @@ def test_status_snapshot(voice_env, monkeypatch):
     assert data["input_error"] is None and data["output_error"] is None
     killswitch.MIC_STATE.set_muted(True)
     assert voice.status()["microphone_muted"] is True
+    killswitch.RATE_STATE.set(4)
+    assert voice.status()["tts_rate"] == 4
 
 
 # -------------------------------------------------------------------- HUD line
@@ -568,7 +644,8 @@ def test_voice_hud_line_modes_and_staleness():
 def test_hud_render_grows_for_voice_line():
     _, base_buttons, base_h = overlay._render_hud_image("AI", "Блокнот", [], 0, 0,
                                                         False, None, None)
-    assert [b[4] for b in base_buttons] == ["pause", "close", "mic", "interrupt"]
+    assert [b[4] for b in base_buttons] == ["pause", "close", "mic", "interrupt",
+                                           "slower", "faster"]
     _, _, voice_h = overlay._render_hud_image("AI", "Блокнот", [], 0, 0, False, None, None,
                                               "Слушаю ответ…")
     assert voice_h == base_h + 16
@@ -577,8 +654,12 @@ def test_hud_render_grows_for_voice_line():
     assert paused_h == base_h
     _, muted_buttons, muted_h = overlay._render_hud_image(
         "AI", "Блокнот", [], 0, 0, False, None, None, "", True)
-    assert [b[4] for b in muted_buttons] == ["pause", "close", "mic", "interrupt"]
+    assert [b[4] for b in muted_buttons] == ["pause", "close", "mic", "interrupt",
+                                             "slower", "faster"]
     assert muted_h == base_h
+    _, _, faster_h = overlay._render_hud_image(
+        "AI", "Блокнот", [], 0, 0, False, None, None, "", False, 3)
+    assert faster_h == base_h
 
 
 # --------------------------------------------------------------- server tools
@@ -607,10 +688,13 @@ def server_env(tmp_path, monkeypatch):
                         f"Local\\WinFrameDaemonLaunchToolTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice, "ensure_daemon", lambda: True)
     monkeypatch.setattr(voice, "MUTED_FLUSH_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(voice, "_TENTATIVE_CAPTURES", [])
     monkeypatch.setattr(killswitch, "SPEECH_INTERRUPT_PATH",
                         tmp_path / "voice-interrupt.json")
     monkeypatch.setattr(killswitch, "MIC_STATE",
                         killswitch.MicState(tmp_path / "voice-mute.json"))
+    monkeypatch.setattr(killswitch, "RATE_STATE",
+                        killswitch.RateState(tmp_path / "voice-rate.json"))
     return server, state
 
 
@@ -672,6 +756,19 @@ def test_server_voice_listen_fresh_only_vs_include_queued(server_env, monkeypatc
     assert seen[1] is None
     age_text = queued.split("age_seconds=", 1)[1].split(",", 1)[0]
     assert float(age_text) >= 29.0
+
+
+def test_server_voice_say_default_rate_is_user_setting(server_env, monkeypatch):
+    server, _ = server_env
+    seen = []
+
+    def fake_speak(text, voice=None, rate=None, stop_check=None):
+        seen.append((text, rate))
+        assert stop_check() is None
+
+    monkeypatch.setattr(server.voice_io, "speak", fake_speak)
+    assert server.voice_say("Привет") == "SPOKEN: Привет"
+    assert seen == [("Привет", None)]
 
 
 def test_server_voice_inbox_tool(server_env, monkeypatch):
@@ -806,11 +903,16 @@ def test_voice_status_tool_works_while_paused(server_env, monkeypatch):
     assert data["control_paused"] is True
     assert data["access_closed"] is False
     assert data["microphone_muted"] is False
+    assert data["tts_rate"] == 0
     assert data["hud_visible"] is True
     killswitch.MIC_STATE.set_muted(True)
-    assert json.loads(server.voice_status())["microphone_muted"] is True
+    killswitch.RATE_STATE.set(3)
+    info = json.loads(server.voice_status())
+    assert info["microphone_muted"] is True
+    assert info["tts_rate"] == 3
     status = json.loads(server.control_status())
     assert status["microphone_muted"] is True
+    assert status["tts_rate"] == 3
 
 
 def test_server_microphone_mute_is_separate_from_pause(server_env, monkeypatch):
@@ -854,6 +956,15 @@ def test_overlay_mic_button_toggles_mic_state(voice_env):
     overlay.ClaudeCursor._do_action(fake, "mic")
     assert killswitch.MIC_STATE.is_muted() is False
     assert fake._hud_dirty is True
+
+
+def test_overlay_speed_buttons_adjust_persisted_rate(voice_env):
+    fake = types.SimpleNamespace(_rate_state=killswitch.RATE_STATE, _hud_dirty=False)
+    overlay.ClaudeCursor._do_action(fake, "faster")
+    assert fake._hud_dirty is True and killswitch.RATE_STATE.get() == 1
+    overlay.ClaudeCursor._do_action(fake, "slower")
+    overlay.ClaudeCursor._do_action(fake, "slower")
+    assert killswitch.RATE_STATE.get() == -1
 
 
 def test_overlay_interrupt_button_requests_speech_stop(voice_env):

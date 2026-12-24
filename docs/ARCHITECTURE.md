@@ -20,13 +20,15 @@
   `AttachThreadInput`/`SwitchToThisWindow`). Replaces PyAutoGUI.
 - `overlay.py` — Win32 layered windows rendered with Pillow (3–4x
   supersampling): per-monitor edge glow, compact task/status HUD with
-  Pause/Resume, Close-access, microphone mute/unmute and stop-speech buttons,
-  virtual `AI` cursor. Always visible while the server runs; excluded from
-  screen capture.
+  Pause/Resume, Close-access, microphone mute/unmute, stop-speech and
+  slower/faster speech-rate buttons, virtual `AI` cursor. Always visible while
+  the server runs; excluded from screen capture.
 - `killswitch.py` — shared `control-state.json` (`paused`, `closed`),
   `Ctrl+Alt+K` toggle/reopen, `Ctrl+Alt+Q` close, `Ctrl+Alt+M` microphone mute
-  toggle, `MicState` (`voice-mute.json`, missing = unmuted, corrupt = muted),
-  tray icon; the process stays connected when access is closed.
+  toggle, `Ctrl+Alt+S` speech interrupt, `MicState` (`voice-mute.json`,
+  missing = unmuted, corrupt = muted), `RateState` (`voice-rate.json`, integer
+  -10..10, missing/corrupt = 0), tray icon; the process stays connected when
+  access is closed.
 - `voice.py` — local voice I/O. `speak` runs Windows SAPI in a short-lived
   helper process (`voice.py --tts-worker`) under `Local\WinFrameVoiceAudio`.
   A singleton background listener (`voice.py --daemon`, mutex
@@ -48,7 +50,10 @@
   `_daemon_transcribe_job` ignores mute for already captured audio (only
   pause/close/HUD loss cancel it), and `inbox`/`listen` return such queued
   messages while muted (waiting up to `MUTED_FLUSH_GRACE_SECONDS` for the
-  in-flight transcription).
+  in-flight transcription). Short speech fragments heard while TTS plays are
+  held in `_TENTATIVE_CAPTURES` for `TENTATIVE_KEEP_SECONDS` (10 s) and flushed
+  if the user presses microphone mute in that window. `speak` uses the
+  persisted `RateState` when `rate` is None; explicit `rate` overrides once.
 - `safety.py`, `resources.py`, `routing.py` — download/install command filter,
   process-kill safety, launch resource limits, message routing tables.
 - `install/` — installer helper scripts and pinned Windows-MCP 0.9.1 patches.
@@ -71,6 +76,9 @@
 - `voice-mute.json` — persistent user microphone mute flag (`{muted, changed_at}`,
   missing = unmuted, corrupt = muted fail-safe); toggled only by the user via
   `Ctrl+Alt+M` or the HUD microphone button and preserved across pauses/restarts.
+- `voice-rate.json` — persistent SAPI speech rate
+  (`{rate, changed_at}`, -10..10, missing/corrupt = 0); adjusted by the HUD
+  «Медленнее»/«Быстрее» buttons; shown on the HUD and in `voice_status.tts_rate`.
 - `voice-inbox.json` — shared queue of up to 20 background transcripts
   (`{id, text, created_at, duration}`), oldest first; serialized by
   `Local\WinFrameVoiceInbox` and consumed by `voice_inbox`/`voice_listen`.

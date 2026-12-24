@@ -38,7 +38,10 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   immediately, but speech captured before the mute is still transcribed and
   queued; read it with `voice_inbox`/`voice_listen` even while muted.
   `MIC_MUTED` means nothing queued was captured; do not retry listening.
-  `voice_say` and desktop control still work.
+  `voice_say` and desktop control still work. The HUD «Медленнее»/«Быстрее»
+  buttons set the user's persisted speech rate; omit `rate` to honor it and do
+  not override it unless the user explicitly asks for faster/slower speech.
+  Short speech during TTS is held for 10 s and queued if the user then mutes.
   `voice_status` is read-only and works while paused for setup checks.
 - Prefer `batch` for repetitive UI sequences and one verification screenshot
   afterwards; prefer `screenshot(window=...)` / `region=...` for checks.
