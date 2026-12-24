@@ -294,7 +294,9 @@ def test_record_wav_emits_partials_during_speech(voice_env, monkeypatch):
                            on_partial=lambda frames, started: partials.append(
                                (len(frames), started)))
     assert len(partials) >= 1
-    assert partials[0][0] >= 20
+    block_seconds = voice_audio.BLOCK_FRAMES / voice_audio.SAMPLE_RATE
+    interval_blocks = int(round(voice_audio.PARTIAL_INTERVAL_SECONDS / block_seconds))
+    assert partials[0][0] >= interval_blocks
     assert partials[0][1] > 0
     assert fake.streams[0].closed
 
