@@ -31,8 +31,11 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   Barge-in stops TTS after ~2 s of user speech or via HUD «Прервать речь» /
   `Ctrl+Alt+S`: `voice_ask` returns the interrupting speech; `VOICE_INTERRUPTED`
   from `voice_say` means read it with `voice_inbox`/`voice_listen`.
-  Microphone mute is user-only (`Ctrl+Alt+M` / HUD button): `MIC_MUTED` means do
-  not listen or retry; `voice_say` and desktop control still work.
+  Microphone mute is user-only (`Ctrl+Alt+M` / HUD button): it closes the mic
+  immediately, but speech captured before the mute is still transcribed and
+  queued; read it with `voice_inbox`/`voice_listen` even while muted.
+  `MIC_MUTED` means nothing queued was captured; do not retry listening.
+  `voice_say` and desktop control still work.
   `voice_status` is read-only and works while paused for setup checks.
 - Prefer `batch` for repetitive UI sequences and one verification screenshot
   afterwards; prefer `screenshot(window=...)` / `region=...` for checks.

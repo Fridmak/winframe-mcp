@@ -39,7 +39,13 @@
   queued. Capture writes a transient `voice.json` `ambient` marker for the HUD
   (30 s heartbeat) and stops the stream on pause/close/HUD loss/mute.
   `listen` waits on the inbox; `inbox` drains it; `MicMuted` aborts only
-  listening when the user mutes the microphone and never blocks TTS.
+  listening when the user mutes the microphone and never blocks TTS. Speech
+  already captured before a mute is flushed instead of discarded: `_record_wav`
+  and the barge-in monitor close the mic immediately but keep captured frames,
+  `_daemon_transcribe_job` ignores mute for already captured audio (only
+  pause/close/HUD loss cancel it), and `inbox`/`listen` return such queued
+  messages while muted (waiting up to `MUTED_FLUSH_GRACE_SECONDS` for the
+  in-flight transcription).
 - `safety.py`, `resources.py`, `routing.py` — download/install command filter,
   process-kill safety, launch resource limits, message routing tables.
 - `install/` — installer helper scripts and pinned Windows-MCP 0.9.1 patches.
@@ -114,6 +120,10 @@ workspace's active recording untouched.
    interrupt the model mid-turn for text generation, only stop its TTS).
    No audio or transcript leaves the PC.
 8. Microphone mute (`Ctrl+Alt+M` / HUD button) is independent of pause/close:
-   it aborts recording with `MIC_MUTED`, blocks `voice_listen`/`voice_ask` and
-   stops the listener, while desktop tools, `voice_say` and already queued
-   inbox messages remain available; agents cannot unmute.
+   it closes the microphone within one ~50 ms block and stops the listener, but
+   speech captured before the mute is still transcribed and queued (the worker
+   ignores mute for already captured audio; only pause/close/HUD loss cancel
+   it). `voice_inbox`/`voice_listen` return that queued speech even while muted;
+   `voice_listen`/`voice_ask` raise `MIC_MUTED` only when nothing queued or
+   captured arrives within a short flush grace. Desktop tools, `voice_say` and
+   queued messages remain available; agents cannot unmute.

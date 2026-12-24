@@ -57,6 +57,7 @@ MAX_INBOX_TEXT = 8000
 MAX_DAEMON_TRANSCRIBERS = 4
 DAEMON_HIDDEN_EXIT_SECONDS = 180.0
 BARGE_IN_SPEECH_SECONDS = 2.0
+MUTED_FLUSH_GRACE_SECONDS = 2.5
 
 _AUDIO_MUTEX_NAME = "Local\\WinFrameVoiceAudio"
 _INBOX_MUTEX_NAME = "Local\\WinFrameVoiceInbox"
@@ -350,9 +351,10 @@ def inbox(timeout_seconds: float = 0.0, consume: bool = True,
 
     Returns oldest messages first. With consume=True the returned messages are
     removed from the shared inbox; consume=False leaves them for later. Waits at
-    most timeout_seconds (0..120, default 0) when the inbox is empty. Raises
-    VoiceAborted if stop_check reports pause/close/HUD loss while waiting;
-    returns immediately when the microphone is muted (queued items still return).
+    most timeout_seconds (0..120, default 0) when the inbox is empty. While the
+    microphone is muted with nothing queued yet, waits up to
+    MUTED_FLUSH_GRACE_SECONDS for speech captured just before the mute to finish
+    transcribing. Raises VoiceAborted if stop_check reports pause/close/HUD loss.
     """
     try:
         timeout = float(timeout_seconds)
@@ -361,21 +363,31 @@ def inbox(timeout_seconds: float = 0.0, consume: bool = True,
     if not math.isfinite(timeout) or not 0.0 <= timeout <= MAX_INBOX_WAIT_SECONDS:
         raise VoiceError(f"timeout_seconds must be between 0 and "
                          f"{MAX_INBOX_WAIT_SECONDS:g}")
-    if timeout <= 0:
-        return _inbox_pop(consume=consume, all_messages=True)
     deadline = time.monotonic() + timeout
+    muted_deadline: float | None = None
     while True:
         messages = _inbox_pop(consume=consume, all_messages=True)
         if messages:
             return messages
-        if killswitch.MIC_STATE.is_muted():
+        now = time.monotonic()
+        muted = killswitch.MIC_STATE.is_muted()
+        if timeout <= 0 and not muted:
             return []
         reason = _stop_reason(stop_check)
         if reason:
             raise VoiceAborted(reason)
-        if time.monotonic() >= deadline:
+        if muted:
+            if muted_deadline is None:
+                muted_deadline = now + MUTED_FLUSH_GRACE_SECONDS
+                if timeout > 0:
+                    muted_deadline = min(muted_deadline, deadline)
+            if now >= muted_deadline:
+                return []
+        else:
+            muted_deadline = None
+        if timeout > 0 and now >= deadline:
             return []
-        time.sleep(0.08)
+        time.sleep(0.05)
 
 
 # --------------------------------------------------------------- background daemon
@@ -537,9 +549,7 @@ def ensure_daemon() -> bool:
         return False
 
 
-def _daemon_control_reason() -> str | None:
-    if killswitch.MIC_STATE.is_muted():
-        return "microphone muted by the user"
+def _daemon_gate_reason() -> str | None:
     if killswitch.STATE.is_closed():
         return "access closed by the user"
     if killswitch.STATE.is_paused():
@@ -547,6 +557,12 @@ def _daemon_control_reason() -> str | None:
     if not _hud_visible():
         return "the HUD is not visible"
     return None
+
+
+def _daemon_control_reason() -> str | None:
+    if killswitch.MIC_STATE.is_muted():
+        return "microphone muted by the user"
+    return _daemon_gate_reason()
 
 
 def _daemon_capture_stop_reason() -> str | None:
@@ -572,15 +588,19 @@ def _clear_ambient_state() -> None:
 
 
 def _daemon_transcribe_job(wav_path: Path, started_at: float) -> None:
-    """Transcribe one captured utterance and append it to the inbox if still allowed."""
+    """Transcribe one captured utterance and append it to the inbox if still allowed.
+
+    Microphone mute does not discard speech that was already captured before the
+    user pressed mute; only pause/close/HUD loss cancels the transcription.
+    """
     try:
-        if _daemon_control_reason():
+        if _daemon_gate_reason():
             return
         model = resolve_model()
         language = resolve_language()
         text = _transcribe(str(wav_path), model, language,
-                           stop_check=_daemon_control_reason)
-        if not text.strip() or _daemon_control_reason():
+                           stop_check=_daemon_gate_reason)
+        if not text.strip() or _daemon_gate_reason():
             return
         _inbox_add(text, time.time() - started_at)
     except (VoiceAborted, NoSpeech, VoiceError):
@@ -620,12 +640,18 @@ def _daemon_barge_in_monitor() -> None:
     speech_blocks = 0
     silence_frames = 0
     interrupt_sent = False
+    flushed_mute = False
     started_at = 0.0
     try:
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
                             dtype="float32", blocksize=BLOCK_FRAMES) as stream:
             while True:
-                if _daemon_control_reason():
+                control_reason = _daemon_control_reason()
+                if control_reason:
+                    if (control_reason == "microphone muted by the user"
+                            and started and captured):
+                        flushed_mute = True
+                        break
                     return
                 if not interrupt_sent and not audio_lock_busy():
                     return
@@ -677,7 +703,7 @@ def _daemon_barge_in_monitor() -> None:
                             return
     except Exception:
         return
-    if not interrupt_sent or not captured:
+    if not captured or (not interrupt_sent and not flushed_mute):
         return
     wav_path: Path | None = None
     try:
@@ -751,7 +777,8 @@ def _daemon_loop() -> int:
             started_at = time.time()
             try:
                 _record_wav(wav_path, 3600.0, DEFAULT_SILENCE_SECONDS,
-                            stop_check=_daemon_capture_stop_reason)
+                            stop_check=_daemon_capture_stop_reason,
+                            flush_on_mute=True)
             except (MicMuted, VoiceAborted, NoSpeech, VoiceError):
                 _clear_ambient_state()
                 try:
@@ -1144,11 +1171,14 @@ def _write_wav(path: Path, frames: list, sr: int = SAMPLE_RATE) -> None:
 
 
 def _record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
-                stop_check=None) -> None:
+                stop_check=None, flush_on_mute: bool = False) -> None:
     """Record one utterance to a 16 kHz mono WAV, ending on trailing silence.
 
     Raises VoiceAborted if stop_check reports a reason, VoiceError on audio
-    failure, and NoSpeech when no speech starts within timeout_seconds.
+    failure, NoSpeech when no speech starts within timeout_seconds, and MicMuted
+    if microphone input is muted. With flush_on_mute=True, speech already
+    captured when the user presses mute is still written to the WAV instead of
+    being discarded (the microphone stream closes immediately either way).
     """
     if killswitch.MIC_STATE.is_muted():
         raise MicMuted()
@@ -1177,6 +1207,8 @@ def _record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
                             dtype="float32", blocksize=BLOCK_FRAMES) as stream:
             while True:
                 if killswitch.MIC_STATE.is_muted():
+                    if flush_on_mute and started and captured:
+                        break
                     raise MicMuted()
                 reason = _stop_reason(stop_check)
                 if reason:
@@ -1233,11 +1265,16 @@ def _record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
 
 def _wait_for_message(timeout_seconds: float, stop_check=None,
                       min_created_at: float | None = None) -> str | None:
-    """Wait for and consume one inbox message, or return None at the deadline."""
+    """Wait for and consume one inbox message, or return None at the deadline.
+
+    Messages already queued are returned even while microphone input is muted.
+    If muted with an empty queue, waits up to MUTED_FLUSH_GRACE_SECONDS for
+    speech captured just before the mute to finish transcribing, then raises
+    MicMuted.
+    """
     deadline = time.monotonic() + timeout_seconds
+    muted_deadline: float | None = None
     while True:
-        if killswitch.MIC_STATE.is_muted():
-            raise MicMuted()
         reason = _stop_reason(stop_check)
         if reason:
             raise VoiceAborted(reason)
@@ -1245,9 +1282,17 @@ def _wait_for_message(timeout_seconds: float, stop_check=None,
                               min_created_at=min_created_at)
         if messages:
             return messages[0]["text"]
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if killswitch.MIC_STATE.is_muted():
+            if muted_deadline is None:
+                muted_deadline = min(deadline, now + MUTED_FLUSH_GRACE_SECONDS)
+            if now >= muted_deadline:
+                raise MicMuted()
+        else:
+            muted_deadline = None
+        if now >= deadline:
             return None
-        time.sleep(0.06)
+        time.sleep(0.05)
 
 
 def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=None,
@@ -1258,10 +1303,12 @@ def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=None,
     (3..120, default 20). The background listener captures speech only while
     control is active, the HUD is visible and the microphone is enabled, and
     queues each locally transcribed utterance; an already queued utterance is
-    returned immediately and consumed. min_created_at ignores older queued
-    messages (used by voice_ask to wait for a fresh reply). Raises NoSpeech on
-    timeout, VoiceAborted if stop_check reports pause/close/HUD loss, MicMuted
-    when the user muted microphone input, and VoiceError on invalid input.
+    returned immediately and consumed, even if the microphone has since been
+    muted. min_created_at ignores older queued messages (used by voice_ask to
+    wait for a fresh reply). Raises NoSpeech on timeout, VoiceAborted if
+    stop_check reports pause/close/HUD loss, MicMuted when muted with no queued
+    or just-captured speech after a short flush grace, and VoiceError on invalid
+    input.
     """
     try:
         timeout = float(timeout_seconds)
@@ -1270,8 +1317,6 @@ def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=None,
     if not math.isfinite(timeout) or not MIN_LISTEN_SECONDS <= timeout <= MAX_LISTEN_SECONDS:
         raise VoiceError(f"timeout_seconds must be between {MIN_LISTEN_SECONDS:g} "
                          f"and {MAX_LISTEN_SECONDS:g}")
-    if killswitch.MIC_STATE.is_muted():
-        raise MicMuted()
     reason = _stop_reason(stop_check)
     if reason:
         raise VoiceAborted(reason)

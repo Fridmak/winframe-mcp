@@ -31,6 +31,7 @@ def voice_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice, "_DAEMON_LAUNCH_MUTEX_NAME",
                         f"Local\\WinFrameDaemonLaunchTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice, "ensure_daemon", lambda: True)
+    monkeypatch.setattr(voice, "MUTED_FLUSH_GRACE_SECONDS", 0.05)
     monkeypatch.setattr(killswitch, "SPEECH_INTERRUPT_PATH",
                         tmp_path / "voice-interrupt.json")
     monkeypatch.setattr(killswitch, "STATE",
@@ -282,15 +283,46 @@ def test_listen_validation(voice_env, monkeypatch):
             voice.inbox(timeout_seconds=bad)
 
 
-def test_listen_refuses_when_microphone_muted(voice_env, monkeypatch):
+def test_listen_refuses_when_microphone_muted_without_queue(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "MUTED_FLUSH_GRACE_SECONDS", 0.05)
     monkeypatch.setattr(voice, "_sd", lambda: pytest.fail("must not open audio"))
     killswitch.MIC_STATE.set_muted(True)
-    voice._inbox_add("queued while muted", 0.5)
     with pytest.raises(voice.MicMuted):
         voice.listen(timeout_seconds=3)
-    # queued messages remain readable through voice_inbox even while muted
-    messages = voice.inbox()
-    assert [m["text"] for m in messages] == ["queued while muted"]
+
+
+def test_listen_returns_pre_mute_queue_even_while_muted(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "_sd", lambda: pytest.fail("must not open audio"))
+    voice._inbox_add("сказано до выключения", 0.5)
+    killswitch.MIC_STATE.set_muted(True)
+    assert voice.listen(timeout_seconds=3) == "сказано до выключения"
+    # queued messages remain readable through voice_inbox while muted
+    voice._inbox_add("ещё одно", 0.5)
+    assert [m["text"] for m in voice.inbox()] == ["ещё одно"]
+
+
+def test_record_wav_flushes_captured_speech_when_muted(voice_env, monkeypatch):
+    fake = FakeSD(_blocks([(0.0, 3), (0.03, 8)]))
+    monkeypatch.setattr(voice, "_sd", lambda: fake)
+
+    def stop():
+        if fake.reads >= 6:
+            killswitch.MIC_STATE.set_muted(True)
+        return None
+
+    path = voice_env / "before-mute.wav"
+    voice._record_wav(path, 3, 0.4, stop_check=stop, flush_on_mute=True)
+    assert fake.streams[0].closed
+    with wave.open(str(path), "rb") as wav:
+        assert wav.getnframes() / wav.getframerate() > 0.3
+
+
+def test_inbox_waits_briefly_for_pre_mute_capture(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "MUTED_FLUSH_GRACE_SECONDS", 0.05)
+    killswitch.MIC_STATE.set_muted(True)
+    started = time.monotonic()
+    assert voice.inbox(timeout_seconds=0) == []
+    assert time.monotonic() - started >= 0.04
 
 
 def test_listen_aborts_on_stop_before_queue(voice_env, monkeypatch):
@@ -352,7 +384,7 @@ def test_daemon_control_and_capture_reasons(voice_env, monkeypatch):
 
 
 def test_daemon_transcribe_job_queues_and_deletes_wav(voice_env, monkeypatch):
-    monkeypatch.setattr(voice, "_daemon_control_reason", lambda: None)
+    monkeypatch.setattr(voice, "_daemon_gate_reason", lambda: None)
     monkeypatch.setattr(voice, "resolve_model", lambda: "gigaam_v3")
     monkeypatch.setattr(voice, "resolve_language", lambda: "ru")
     seen = {}
@@ -372,13 +404,25 @@ def test_daemon_transcribe_job_queues_and_deletes_wav(voice_env, monkeypatch):
     assert not path.exists()
 
 
-def test_daemon_transcribe_job_discards_when_muted(voice_env, monkeypatch):
-    monkeypatch.setattr(voice, "_daemon_control_reason",
-                        lambda: "microphone muted by the user" if killswitch.MIC_STATE.is_muted() else None)
+def test_daemon_transcribe_job_queues_capture_muted_after_speech(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "_daemon_gate_reason", lambda: None)
     monkeypatch.setattr(voice, "resolve_model", lambda: "gigaam_v3")
     monkeypatch.setattr(voice, "resolve_language", lambda: "ru")
-    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: "should not queue")
+    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: "сказал до выключения")
     killswitch.MIC_STATE.set_muted(True)
+    path = voice_env / "utterance.wav"
+    path.write_bytes(b"RIFF")
+    assert voice._DAEMON_TRANSCRIBE_SLOTS.acquire(blocking=False)
+    voice._daemon_transcribe_job(path, time.time())
+    assert [m["text"] for m in voice.inbox()] == ["сказал до выключения"]
+    assert not path.exists()
+
+
+def test_daemon_transcribe_job_discards_on_pause(voice_env, monkeypatch):
+    monkeypatch.setattr(voice, "_daemon_gate_reason", lambda: "paused by the user")
+    monkeypatch.setattr(voice, "resolve_model", lambda: "gigaam_v3")
+    monkeypatch.setattr(voice, "resolve_language", lambda: "ru")
+    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: pytest.fail("must not transcribe"))
     path = voice_env / "utterance.wav"
     path.write_bytes(b"RIFF")
     assert voice._DAEMON_TRANSCRIBE_SLOTS.acquire(blocking=False)
@@ -399,6 +443,7 @@ def test_daemon_barge_in_interrupts_after_two_seconds_and_queues(voice_env, monk
     fake = FakeSD(_blocks([(0.0, 3), (0.03, 50), (0.0, 30)]))
     monkeypatch.setattr(voice, "_sd", lambda: fake)
     monkeypatch.setattr(voice, "_daemon_control_reason", lambda: None)
+    monkeypatch.setattr(voice, "_daemon_gate_reason", lambda: None)
     monkeypatch.setattr(voice, "resolve_model", lambda: "gigaam_v3")
     monkeypatch.setattr(voice, "resolve_language", lambda: "ru")
     monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: "подожди, я не договорил")
@@ -560,6 +605,7 @@ def server_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice, "_DAEMON_LAUNCH_MUTEX_NAME",
                         f"Local\\WinFrameDaemonLaunchToolTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice, "ensure_daemon", lambda: True)
+    monkeypatch.setattr(voice, "MUTED_FLUSH_GRACE_SECONDS", 0.05)
     monkeypatch.setattr(killswitch, "SPEECH_INTERRUPT_PATH",
                         tmp_path / "voice-interrupt.json")
     monkeypatch.setattr(killswitch, "MIC_STATE",

@@ -280,9 +280,10 @@ VOICE (optional local speech):
   * The user can mute ONLY the microphone with the HUD microphone button or
     Ctrl+Alt+M without pausing control. That mute is controlled only by the
     user: never try to unmute it yourself. While muted the background listener
-    stops and voice_listen/voice_ask return `MIC_MUTED: ...`; voice_say and
-    desktop tools still work, and already queued inbox messages can still be
-    read. Do not retry listening; continue working or wait for the user.
+    stops, and voice_listen/voice_ask return `MIC_MUTED: ...` when nothing was
+    queued. Speech captured before the mute is still transcribed and queued:
+    queued messages are returned by voice_inbox and voice_listen even while
+    muted. Do not retry listening; continue working or wait for the user.
   * Barge-in: while voice_say/voice_ask is playing, about 2 s of meaningful
     user speech stops playback automatically. voice_ask then waits for and
     returns the interrupting speech as `USER_SAID: ...`; voice_say returns
@@ -1545,11 +1546,12 @@ def voice_listen(timeout_seconds: float = 20.0) -> str:
     (default 20). While control is active, the HUD is visible and the microphone
     is enabled, the background listener continuously transcribes speech with the
     local Hex app and queues it; an already queued message returns immediately.
-    Returns "USER_SAID: <transcript>", "NO_SPEECH: ..." when no queued or live
-    utterance arrives before the timeout, "VOICE_ABORTED: ..." if the user pauses/
-    closes access or hides the HUD, "MIC_MUTED: ..." when the microphone is muted
-    (HUD button / Ctrl+Alt+M), or "error: ...". Temporary WAVs are deleted and
-    nothing is uploaded."""
+    Returns "USER_SAID: <transcript>", including messages captured just before the
+    microphone was muted, "NO_SPEECH: ..." when no queued or live utterance
+    arrives before the timeout, "VOICE_ABORTED: ..." if the user pauses/closes
+    access or hides the HUD, "MIC_MUTED: ..." when the microphone is muted with
+    no queued/pre-mute speech (after a short flush grace), or "error: ...".
+    Temporary WAVs are deleted and nothing is uploaded."""
     return _voice_call("listen", lambda: _voice_listen_impl(timeout_seconds))
 
 

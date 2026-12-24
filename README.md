@@ -49,8 +49,10 @@ Two local MCP servers:
   HUD or microphone mute stops capture immediately; the HUD shows `Слушаю…` /
   `Говорю: …`. A separate HUD button and `Ctrl+Alt+M` toggle **only**
   microphone input: when muted, `voice_listen` and `voice_ask` return
-  `MIC_MUTED: ...` while desktop control and `voice_say` keep working; already
-  queued inbox messages remain readable and only the user can unmute.
+  `MIC_MUTED: ...` while desktop control and `voice_say` keep working; speech
+  already captured before the mute is still transcribed and queued, so
+  `voice_inbox`/`voice_listen` return it after the mute, and only the user can
+  unmute.
   Barge-in stops playback after about 2 s of meaningful user speech: `voice_ask`
   returns the interrupting speech, `voice_say` returns `VOICE_INTERRUPTED`, and
   the HUD «Прервать речь» button or `Ctrl+Alt+S` stops speech immediately.
@@ -65,8 +67,11 @@ Safety / control model:
   refuse tool calls.
 - `Ctrl+Alt+M` or the HUD «Выключить микрофон» button: mute/unmute microphone
   input only. Control stays active and `voice_say` still speaks; `voice_listen`
-  and `voice_ask` refuse with `MIC_MUTED` until the user unmutes. The choice
-  persists across pauses/restarts (`voice-mute.json`); only the user can toggle it.
+  and `voice_ask` refuse with `MIC_MUTED` only when nothing captured before the
+  mute is queued. The microphone closes immediately, but speech already
+  captured is still transcribed and delivered through `voice_inbox` /
+  `voice_listen`. The choice persists across pauses/restarts (`voice-mute.json`);
+  only the user can toggle it.
 - `Ctrl+Alt+S` or the HUD «Прервать речь» button: stop the current spoken reply
   immediately. The background listener also stops playback after ~2 s of
   meaningful user speech (barge-in).
@@ -100,7 +105,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (133 tests).
+4. runs the test suite (137 tests).
 
 ## Requirements
 
