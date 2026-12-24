@@ -54,3 +54,11 @@ start.
 4. `find_on_screen` executes OpenCV off-process so the idle server stays small.
 5. Overlay/input scripts must not inject synthetic Alt taps for focus
    (WinUI apps show access-key badges otherwise).
+6. OpenCode starts one MCP server process per workspace, so several
+   `winframe` processes may run concurrently. Only the owner of the
+   `Local\WinFrameOverlayOwner` mutex creates the HUD/edge glow; other
+   processes forward virtual-cursor moves through `cursor.json`, share
+   `hud.json`/`activity.json`, and check HUD visibility by class name. If the
+   owner exits, a watchdog promotes another server process within ~2 s.
+   HUD dragging polls the mouse button instead of `SetCapture`, so user drags
+   cannot capture the agent's synthetic mouse input.

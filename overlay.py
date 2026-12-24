@@ -59,6 +59,7 @@ PAUSED_SHOW_S = 900.0
 HUD_PATH = killswitch.STATE_DIR / "hud.json"
 HUD_POS_PATH = killswitch.STATE_DIR / "hud-pos.json"
 ACTIVITY_PATH = killswitch.STATE_DIR / "activity.json"
+CURSOR_REQUEST_PATH = killswitch.STATE_DIR / "cursor.json"
 
 # Palette — dark navy card, warm orange accent, amber/grey when paused.
 TEXT = (241, 245, 249, 255)
@@ -849,6 +850,18 @@ def _read_json(path):
         return None
 
 
+def _read_cursor_request():
+    """Read a cross-process cursor move written by another MCP server instance."""
+    data = _read_json(CURSOR_REQUEST_PATH)
+    if data is None:
+        return None
+    mtime_ns, payload = data
+    try:
+        return mtime_ns, (int(payload["x"]), int(payload["y"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def _age(data, now: float) -> float:
     if not data:
         return 1e9
@@ -884,6 +897,7 @@ class ClaudeCursor:
         self._buttons: list[tuple] = []
         self._dragging = False
         self._drag_off = (0, 0)
+        self._last_placed = None
         self._last_poll = 0.0
         self._hud_affinity = False
         self._hud_hwnd = 0
@@ -896,6 +910,7 @@ class ClaudeCursor:
         self._cursor_visible = False
         self._cursor_pos = [0, 0]
         self._cursor_last = 0.0
+        self._cursor_req_stamp = None
         self._glide_from = (0, 0)
         self._glide_to = (0, 0)
         self._glide_index = 0
@@ -972,6 +987,8 @@ class ClaudeCursor:
             ex_hud, wc.lpszClassName, "WinFrame HUD", win32con.WS_POPUP,
             0, 0, 10, 10, 0, 0, wc.hInstance, None)
         _user32.SetTimer(self._hud_hwnd, _TIMER_TICK, TICK_MS, None)
+        req = _read_cursor_request()
+        self._cursor_req_stamp = req[0] if req is not None else None
         self._tick()
         win32gui.PumpMessages()
 
@@ -998,11 +1015,28 @@ class ClaudeCursor:
     def _move_hud_window(self) -> None:
         if not self._hud_hwnd or not self._hud_shown:
             return
+        wx, wy = self._card_x - SHADOW_PAD, self._card_y - SHADOW_PAD
+        key = (wx, wy, self._window_w, self._window_h)
+        if key == self._last_placed:
+            return
+        self._last_placed = key
         _user32.SetWindowPos(
-            self._hud_hwnd, _HWND_TOPMOST,
-            self._card_x - SHADOW_PAD, self._card_y - SHADOW_PAD,
-            self._window_w, self._window_h,
+            self._hud_hwnd, _HWND_TOPMOST, wx, wy, self._window_w, self._window_h,
             _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
+
+    def _update_drag_position(self) -> None:
+        if not self._dragging or self._card_x is None:
+            return
+        try:
+            cx, cy = self._win32[2].GetCursorPos()
+        except Exception:
+            return
+        sw, sh = self._screen_size()
+        nx = max(0, min(max(0, sw - HUD_W), cx - self._drag_off[0]))
+        ny = max(0, min(max(0, sh - 40), cy - self._drag_off[1]))
+        if (nx, ny) != (self._card_x, self._card_y):
+            self._card_x, self._card_y = nx, ny
+            self._move_hud_window()
 
     def _do_action(self, action: str) -> None:
         if action == "pause":
@@ -1030,12 +1064,11 @@ class ClaudeCursor:
             _user32.ShowWindow(self._hud_hwnd, _SW_HIDE)
         self._hud_shown = False
         self._hud_sig = None
+        self._last_placed = None
         self._buttons = []
         self._hover = None
         self._press = None
-        if self._dragging:
-            self._dragging = False
-            _user32.ReleaseCapture()
+        self._dragging = False
 
     def _render_hud(self, hud_mtime, title: str, target: str, tasks: list[str],
                     active: int, extra: int, paused: bool) -> None:
@@ -1060,11 +1093,12 @@ class ClaudeCursor:
         wx, wy = self._card_x - SHADOW_PAD, self._card_y - SHADOW_PAD
         self._dib_hud.push(self._hud_hwnd, wx, wy, premul, 255)
         self._window_w, self._window_h = win_w, win_h
+        _user32.SetWindowPos(
+            self._hud_hwnd, _HWND_TOPMOST, wx, wy, win_w, win_h,
+            _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
+        self._last_placed = (wx, wy, win_w, win_h)
         if not self._hud_shown:
             _user32.ShowWindow(self._hud_hwnd, _SW_SHOWNOACTIVATE)
-            _user32.SetWindowPos(
-                self._hud_hwnd, _HWND_TOPMOST, wx, wy, win_w, win_h,
-                _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
             if not DEBUG_CAPTURE and not self._hud_affinity:
                 self._hud_affinity = bool(_user32.SetWindowDisplayAffinity(
                     self._hud_hwnd, WDA_EXCLUDEFROMCAPTURE))
@@ -1181,6 +1215,20 @@ class ClaudeCursor:
             pass
         if target is not None:
             self._start_glide(target)
+        req = _read_cursor_request()
+        if req is not None and req[0] != self._cursor_req_stamp:
+            self._cursor_req_stamp = req[0]
+            self._start_glide(req[1])
+
+        if self._dragging:
+            # Poll mouse button + cursor without SetCapture: capture in this
+            # process would also capture the agent's synthetic real-mouse input.
+            if _user32.GetAsyncKeyState(0x01) & 0x8000:
+                self._update_drag_position()
+            else:
+                self._dragging = False
+                self._save_hud_pos()
+                self._hud_dirty = True
 
         if (self._cursor_visible
                 and not self._gliding
@@ -1243,19 +1291,12 @@ class ClaudeCursor:
                     self._dragging = True
                     self._drag_off = (
                         cx - (self._card_x or 0), cy - (self._card_y or 0))
-                    _user32.SetCapture(self._hud_hwnd)
                 self._hud_dirty = True
                 return 0
 
             if msg == win32con.WM_MOUSEMOVE:
-                if self._dragging and self._card_x is not None:
-                    cx, cy = win32gui.GetCursorPos()
-                    sw, sh = self._screen_size()
-                    self._card_x = max(0, min(max(0, sw - HUD_W),
-                                              cx - self._drag_off[0]))
-                    self._card_y = max(0, min(max(0, sh - 40),
-                                              cy - self._drag_off[1]))
-                    self._move_hud_window()
+                if self._dragging:
+                    self._update_drag_position()
                 return 0
 
             if msg == win32con.WM_LBUTTONUP:
@@ -1269,7 +1310,6 @@ class ClaudeCursor:
                     self._hud_dirty = True
                 if self._dragging:
                     self._dragging = False
-                    _user32.ReleaseCapture()
                     self._save_hud_pos()
                     self._hud_dirty = True
                 return 0

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+from ctypes import wintypes
 import json
 import logging
 import os
@@ -77,9 +78,91 @@ _TARGET = {"hwnd": 0}
 # Where Claude last clicked: the field the Chromium typing route writes into.
 _LAST_CLICK = {"hwnd": 0, "xy": None}
 
-# Claude's visible cursor; started in __main__ (not on import, so tests stay headless).
-CURSOR: overlay.ClaudeCursor | None = None
+# Single shared overlay owner. Multiple OpenCode workspaces spawn several
+# windows_control server processes; only the mutex owner draws the HUD/glow.
+CURSOR: object | None = None
 _MAIN_STARTED = False
+_OVERLAY_MUTEX = None
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+_kernel32.CreateMutexW.restype = ctypes.c_void_p
+_kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+_kernel32.CloseHandle.restype = ctypes.c_int
+
+
+def _try_acquire_overlay_mutex() -> bool:
+    global _OVERLAY_MUTEX
+    if _OVERLAY_MUTEX is not None:
+        return True
+    try:
+        handle = _kernel32.CreateMutexW(None, 0, "Local\\WinFrameOverlayOwner")
+        if not handle:
+            return True  # cannot create mutex: keep working as an owner
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            _kernel32.CloseHandle(handle)
+            return False
+        _OVERLAY_MUTEX = handle
+        return True
+    except Exception:
+        return True
+
+
+class _CursorProxy:
+    """Forward cursor moves to the single overlay-owning server process."""
+
+    def __init__(self) -> None:
+        self.ready = threading.Event()
+        self.ready.set()
+        self.capture_excluded = True
+
+    def move_to(self, x: int, y: int) -> None:
+        try:
+            path = killswitch.STATE_DIR / "cursor.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"x": int(x), "y": int(y), "updated_at": time.time()}),
+                           encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+
+def _overlay_window_matches(prefix: str, visible_only: bool) -> bool:
+    found = False
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def callback(hwnd, _lparam):
+        nonlocal found
+        try:
+            if (not visible_only or win32gui.IsWindowVisible(hwnd)) and \
+                    win32gui.GetClassName(hwnd).startswith(prefix):
+                found = True
+                return False
+        except Exception:
+            pass
+        return True
+
+    try:
+        ctypes.windll.user32.EnumWindows(callback, 0)
+    except Exception:
+        return False
+    return found
+
+
+def _overlay_watchdog() -> None:
+    """If the overlay owner process exits, another server process takes over."""
+    global CURSOR
+    while True:
+        time.sleep(2.0)
+        if _OVERLAY_MUTEX is not None:
+            return
+        if _try_acquire_overlay_mutex():
+            try:
+                CURSOR = overlay.ClaudeCursor()
+                _audit("OVERLAY_OWNER_TAKEOVER", pid=os.getpid())
+            except Exception as exc:
+                _audit("OVERLAY_TAKEOVER_FAILED", error=str(exc)[:200])
+            return
 
 Mode = Literal["auto", "background", "real"]
 
@@ -265,16 +348,8 @@ def _request_access(tool: str) -> bool:
 
 
 def _hud_visible() -> bool:
-    """True only when the overlay's HUD window is really shown on screen."""
-    cursor = CURSOR
-    if cursor is None:
-        return False
-    try:
-        hwnd = int(getattr(cursor, "_hud_hwnd", 0) or 0)
-        return bool(hwnd and win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd)
-                    and getattr(cursor, "_hud_shown", False))
-    except Exception:
-        return False
+    """True when ANY server instance shows the shared WinFrameHud window."""
+    return _overlay_window_matches("WinFrameHud", visible_only=True)
 
 
 def _wait_hud_visible(timeout: float = 1.5) -> bool:
@@ -1328,8 +1403,8 @@ def control_status() -> str:
         "target_window": _title(h) if h and win32gui.IsWindow(h) else None,
         "user_cursor": list(win32api.GetCursorPos()),
         "hud_visible": _hud_visible(),
-        "claude_cursor_overlay": bool(CURSOR and CURSOR.ready.is_set()),
-        "overlay_hidden_from_screenshots": bool(CURSOR and CURSOR.capture_excluded),
+        "claude_cursor_overlay": _overlay_window_matches("WinFrameHud", visible_only=False),
+        "overlay_hidden_from_screenshots": _overlay_window_matches("WinFrameHud", visible_only=False),
     }, indent=1)
 
 
@@ -1459,31 +1534,37 @@ def batch(actions: list[dict], stop_on_error: bool = True) -> str:
 
 
 if __name__ == "__main__":
-    # Fresh installs have no state file: create it explicitly as ACTIVE so
-    # Windows-MCP and the HUD agree there is nothing paused yet.
-    if not killswitch.STATE.path.exists():
-        killswitch.STATE.set_paused(False)
-    # A HUD or heartbeat left over from a previous server process must not reappear.
-    cleared = False
-    for name in ("hud.json", "activity.json", "close.request"):
-        try:
-            (killswitch.STATE_DIR / name).unlink()
-            cleared = True
-        except FileNotFoundError:
-            pass
-    # Interrupted atomic writes from a killed process are junk; drop them too.
-    for name in ("hud.tmp", "activity.tmp", "hud-pos.tmp", "control-state.tmp",
-                 "hud.json.tmp", "activity.json.tmp", "hud-pos.json.tmp"):
-        try:
-            (killswitch.STATE_DIR / name).unlink()
-        except FileNotFoundError:
-            pass
-    if cleared:
-        _audit("HUD_STALE_CLEARED")
+    overlay_owner = _try_acquire_overlay_mutex()
+    if overlay_owner:
+        # Fresh installs have no state file: create it explicitly as ACTIVE so
+        # Windows-MCP and the HUD agree there is nothing paused yet.
+        if not killswitch.STATE.path.exists():
+            killswitch.STATE.set_paused(False)
+        # A HUD or heartbeat left over from a previous owner must not reappear.
+        cleared = False
+        for name in ("hud.json", "activity.json", "close.request"):
+            try:
+                (killswitch.STATE_DIR / name).unlink()
+                cleared = True
+            except FileNotFoundError:
+                pass
+        # Interrupted atomic writes from a killed process are junk; drop them too.
+        for name in ("hud.tmp", "activity.tmp", "hud-pos.tmp", "control-state.tmp",
+                     "hud.json.tmp", "activity.json.tmp", "hud-pos.json.tmp"):
+            try:
+                (killswitch.STATE_DIR / name).unlink()
+            except FileNotFoundError:
+                pass
+        if cleared:
+            _audit("HUD_STALE_CLEARED")
     _audit("server_start", pid=os.getpid(), protected=sorted(PROTECTED_PIDS),
-           paused=killswitch.STATE.is_paused())
+           paused=killswitch.STATE.is_paused(), overlay_owner=overlay_owner)
     killswitch.start_controller(
         on_change=lambda paused: _audit("KILL_SWITCH", paused=paused))
-    CURSOR = overlay.ClaudeCursor()
+    if overlay_owner:
+        CURSOR = overlay.ClaudeCursor()
+    else:
+        CURSOR = _CursorProxy()
+        threading.Thread(target=_overlay_watchdog, name="overlay-watchdog", daemon=True).start()
     _MAIN_STARTED = True
     mcp.run()
