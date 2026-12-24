@@ -22,8 +22,14 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 - Every `winframe` and `winframe_system` tool refuses while the HUD is not
   visible or control is paused. Do not try to work around that via shell.
 - Voice tools (`voice_turn`, `voice_say`, `voice_listen`, `voice_ask`,
-  `voice_inbox`) stay behind the same HUD/pause/close gate and are local-only
-  (Hex transcription + Windows SAPI). For streaming narration while continuing
+  `voice_inbox`, `voice_set_voice`) stay behind the same HUD/pause/close gate
+  and are local-only (Hex transcription + Windows SAPI by default). Optional
+  Piper/Silero neural voices are installed on user request with
+  `scripts/install_voice.py --voice silero-baya --accept-license` (Silero is
+  CC BY-NC-SA 4.0 non-commercial; ask the user first) or `--voice piper-dmitri`
+  and selected at runtime via `voice_set_voice`; `voice_status.tts_backends`
+  lists installed backends/voices/licenses and stored files stay under
+  `%LOCALAPPDATA%\winframe\tts`. For streaming narration while continuing
   desktop/browser work, call `voice_say(..., wait=False)`: it returns
   `QUEUED: ...` immediately, a singleton speech worker plays chunks in order,
   and the queue clears on barge-in, manual stop, pause/close or HUD loss;
@@ -76,8 +82,10 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   audio stream and never open real microphones or speakers.
 - `voice_daemon.py` uses the running Hex local API for fast/partial
   transcription with `hex transcribe` CLI fallback, `voice_speech.py` owns the
-  async TTS queue worker, and `voice_tts.py` runs a short-lived SAPI worker
-  for TTS; `sounddevice` is pinned in `requirements.txt`. Modules access runtime paths through `paths` and shared
+  async TTS queue worker, `voice_backends.py` drives optional Piper/Silero
+  synthesis and playback, and `voice_tts.py` runs a short-lived TTS worker
+  (`voice.py --tts-worker --backend ...`); `sounddevice` is pinned in
+  `requirements.txt`. Modules access runtime paths through `paths` and shared
   state through `control_state` rather than importing each other's globals.
 - The OpenCode skill for agents using this MCP lives in
   `skills/winframe/SKILL.md`; `install/register_opencode.py` copies it to

@@ -29,7 +29,7 @@ If it shows **ПАУЗА**, the user must press `Ctrl+Alt+K` (or click «Про�
 
 Two local MCP servers:
 
-- **`winframe`** (33 tools): Windows desktop GUI control — screen
+- **`winframe`** (34 tools): Windows desktop GUI control — screen
   screenshots (native 1:1 by default), mouse/keyboard (background window
   messages/UIA first, brief real-cursor fallback), UI Automation find/click,
   windows/programs, virtual AI cursor, edge glow + task HUD, `batch` for up to
@@ -64,12 +64,20 @@ Two local MCP servers:
   older speak-question-then-listen wrapper (speech captured while the question
   is still playing counts); every `USER_SAID` result includes
   `TIMING: age_seconds=..., said_at=...` so stale queued speech is not mistaken
-  for a fresh answer; `voice_say` speaks through Windows SAPI, and
-  `voice_say(wait=False)` returns `QUEUED: ...` immediately for ordered
+  for a fresh answer; `voice_say` speaks through the active local TTS backend,
+  and `voice_say(wait=False)` returns `QUEUED: ...` immediately for ordered
   background playback while the agent keeps calling desktop tools and enqueuing
   more chunks (queue stops and clears on barge-in, manual stop, pause/close or
-  HUD loss; `voice_status` reports `speech_queue_pending`); `voice_status`
-  reports Hex/model/microphone/daemon/inbox/rate readiness (read-only, works
+  HUD loss; `voice_status` reports `speech_queue_pending`). Windows SAPI is the
+  built-in default; optional local neural backends (Piper or Silero) are
+  installed on demand with `scripts/install_voice.py --voice silero-baya
+  --accept-license` / `--voice piper-dmitri` into `%LOCALAPPDATA%\winframe\tts`
+  (Silero `v5_6_ru` + runtime ~400 MB, license CC BY-NC-SA 4.0 non-commercial;
+  Piper voice + runtime ~200 MB, denis/dmitri voices CC0, runtime GPL-3.0).
+  `voice_set_voice(backend, voice)` switches the persisted backend/voice at
+  runtime without restart (fallback to SAPI if files are missing);
+  `voice_status` reports Hex/model/microphone/daemon/inbox/rate and TTS
+  backend/voice readiness with installed voices and licenses (read-only, works
   while paused).
   HUD «Медленнее»/«Быстрее» buttons adjust the persisted speech rate (-10..10,
   default 0 = normal), shown on the HUD and in `voice_status.tts_rate`;
@@ -143,7 +151,7 @@ It performs:
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved) and copies the bundled
    agent skill to `~/.config/opencode/skills/winframe/SKILL.md`;
-4. runs the test suite (176 tests).
+4. runs the test suite (185 tests).
 
 ## Requirements
 
@@ -153,10 +161,13 @@ It performs:
 - No administrator rights needed for the default per-user install.
 - Optional voice input: [Hex for Windows](https://anoma.ly/hex/windows) installed
   with a local speech model. `install.ps1` does not install Hex or download
-  models. `voice_say` needs only built-in Windows SAPI voices; the background
-  listener, `voice_inbox`, `voice_listen`, `voice_turn` and `voice_ask` need a
-  working `hex transcribe` (the running Hex app's local API is used first for
-  speed; the CLI is the fallback). By default the model and
+  models. `voice_say` needs only built-in Windows SAPI voices by default;
+  optional Piper/Silero neural voices are installed separately on request with
+  `scripts/install_voice.py --voice <target>` (Silero requires
+  `--accept-license` for its CC BY-NC-SA 4.0 non-commercial license). The
+  background listener, `voice_inbox`, `voice_listen`, `voice_turn` and
+  `voice_ask` need a working `hex transcribe` (the running Hex app's local API
+  is used first for speed; the CLI is the fallback). By default the model and
   language come from Hex's settings (`gigaam_v3` / `ru` when absent); override
   with `WINFRAME_VOICE_MODEL` / `WINFRAME_VOICE_LANGUAGE`, or point
   `WINFRAME_HEX` at `hex.com`. `WINFRAME_VOICE_SILENCE_SECONDS` tunes how long
@@ -175,7 +186,9 @@ State files live in `%LOCALAPPDATA%\winframe`:
 `voice-tmp/` (temporary WAVs are deleted after each call and stale recordings
 older than 1 h are cleaned at server startup), persistent
 `voice-mute.json` (user microphone mute), `voice-rate.json` (persisted SAPI
-speech rate), `voice-inbox.json` (shared queue of
+speech rate), `voice-tts.json` (persisted TTS backend/voice selection),
+`tts/` (optional Piper/Silero runtime and models, installed on demand),
+`voice-inbox.json` (shared queue of
 up to 20 background transcripts), `voice-speech-queue.json` (transient ordered
 async speech queue), transient `voice-interrupt.json` (stop
 request) and `voice-daemon.json` (listener pid/code stamp used to replace a

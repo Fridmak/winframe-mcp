@@ -198,10 +198,12 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
                   wait: bool = True) -> str:
         """Speak text through the local Windows SAPI voice; optionally enqueue it.
 
-        text: plain text to speak, 1-1500 characters. voice: optional case-insensitive
-        SAPI voice description fragment from voice_status `tts_voices`; an empty or
-        unmatched fragment uses the Russian SAPI voice when installed, otherwise the
-        system default. rate: optional integer -10..10 (0 normal; negative slower,
+        text: plain text to speak, 1-1500 characters. voice: optional voice override
+        for the active TTS backend — a case-insensitive SAPI voice description
+        fragment for SAPI, or an installed voice name (baya, xenia, dmitri...) for
+        Piper/Silero. Omit it to use the configured default; use voice_set_voice to
+        change the default backend/voice, and voice_status to list installed ones.
+        rate: optional integer -10..10 (0 normal; negative slower,
         positive faster); omit to use the user's persisted HUD speech-rate setting
         (default 0, shown in voice_status.tts_rate).
         wait=True (default) blocks until playback finishes and returns
@@ -362,11 +364,39 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         return voice_call("ask", run)
 
     @mcp.tool()
+    @guard
+    def voice_set_voice(backend: str, voice: str = "") -> str:
+        """Select the active local TTS backend and voice for later speech calls.
+
+        backend: "sapi" (built-in Windows voices), "piper" (lightweight neural
+        voices installed by scripts/install_voice.py) or "silero" (Silero
+        v5_6_ru neural voices; optional CC BY-NC-SA model installed separately).
+        voice: optional voice name/fragment for that backend; omit or pass an
+        empty string to use the backend's default installed voice. SAPI accepts
+        any SAPI description fragment; Piper/Silero require an installed voice
+        listed by voice_status.tts_backends (for example baya or xenia).
+        Persists the selection in voice-tts.json; applies to subsequent
+        voice_say/voice_turn/queued utterances without restarting the server.
+        Returns JSON {"backend": ..., "voice": ..., "available_voices": [...]}.
+        Returns "error: ..." when the backend or requested voice is not
+        installed (run scripts/install_voice.py to install optional voices).
+        Works behind the same HUD/pause gate as other voice tools."""
+        def run() -> str:
+            selection = voice_tts.set_selection(backend, voice)
+            audit("VOICE_SET_VOICE", backend=selection["backend"],
+                  voice=selection["voice"])
+            return json.dumps(selection, ensure_ascii=False)
+
+        return voice_call("set_voice", run)
+
+    @mcp.tool()
     def voice_status() -> str:
         """Report local voice setup without using the microphone or speakers (read-only).
 
-        Returns JSON with Hex CLI/version, selected STT model/language, SAPI voices,
-        default microphone/output, audio-busy/activity flags, and control state. Works
+        Returns JSON with Hex CLI/version, selected STT model/language, active TTS
+        backend/voice, voices for each installed backend (`tts_backends` with
+        availability, license and install hint), SAPI voices, default
+        microphone/output, audio-busy/activity flags, and control state. Works
         even while paused or access-closed so the user/agent can troubleshoot setup."""
         data = voice.status()
         data["control_paused"] = control_state.STATE.is_paused()
@@ -382,5 +412,6 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         "voice_inbox": voice_inbox,
         "voice_turn": voice_turn,
         "voice_ask": voice_ask,
+        "voice_set_voice": voice_set_voice,
         "voice_status": voice_status,
     }

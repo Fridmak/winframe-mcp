@@ -1,4 +1,4 @@
-"""Windows SAPI speech output, rate/interrupt handling and audio serialization."""
+"""Local TTS orchestration: SAPI/Piper/Silero worker, rate, barge-in, audio lock."""
 from __future__ import annotations
 
 import contextlib
@@ -10,6 +10,7 @@ from pathlib import Path
 
 import control_state
 import paths
+import voice_backends
 import voice_errors
 import voice_store
 import winproc
@@ -41,8 +42,19 @@ def _voice_script() -> str:
     return str(Path(__file__).with_name("voice.py"))
 
 
-def tts_worker_say(text: str, voice: str, rate: int) -> int:
-    """Run inside the SAPI helper process: speak synchronously via COM."""
+def tts_worker_say(text: str, voice: str, rate: int, backend: str = "sapi") -> int:
+    """Run inside the helper process: speak using the selected local TTS backend.
+
+    Windows SAPI speaks synchronously via COM; piper/silero synthesize a WAV
+    through the optional local runtime and play it through sounddevice.
+    """
+    if backend != "sapi":
+        try:
+            voice_backends.synthesize_and_play(backend, text, voice, int(rate))
+            return 0
+        except Exception as exc:
+            sys.stderr.write(f"{backend} speech failed: {exc}\n")
+            return 1
     try:
         import pythoncom
         import win32com.client
@@ -112,19 +124,22 @@ def tts_worker_voices() -> int:
             pass
 
 
-def _run_tts(text: str, voice: str, rate: int, stop_check=None) -> None:
+def _run_tts(text: str, voice: str, rate: int, stop_check=None,
+             backend: str = "sapi") -> None:
     reason = winproc.stop_reason(stop_check)
     if reason:
         raise voice_errors.VoiceAborted(reason)
     cmd = [sys.executable, _voice_script(), "--tts-worker",
-           "--voice", voice, "--rate", str(rate)]
-    timeout = min(180.0, max(15.0, 8.0 + len(text) * 0.35))
+           "--backend", backend, "--voice", voice, "--rate", str(rate)]
+    timeout = min(300.0, max(20.0, 15.0 + len(text) * 0.8))
     rc, _out, err = winproc.run_monitored(
         cmd, timeout=timeout, stop_check=stop_check,
         input_bytes=text.encode("utf-8"))
     if rc != 0:
         detail = err.strip()[-300:] or f"exit code {rc}"
-        raise voice_errors.VoiceError(f"Windows SAPI speech failed: {detail}")
+        label = {"sapi": "Windows SAPI", "piper": "Piper",
+                 "silero": "Silero"}.get(backend, backend)
+        raise voice_errors.VoiceError(f"{label} speech failed: {detail}")
 
 
 def list_tts_voices() -> list[str]:
@@ -188,19 +203,97 @@ def validate_speech_request(text: str, voice: str | None = None,
     return normalized, selected_voice, rate_value
 
 
+def resolve_selection(voice_override: str | None = None) -> tuple[str, str]:
+    """Return effective (backend, voice), falling back to SAPI when unavailable.
+
+    voice_override applies to the configured backend for one call: SAPI accepts
+    a description fragment; Piper/Silero require an installed voice name. An
+    unavailable configured backend or missing model falls back to SAPI.
+    """
+    config = control_state.TTS_CONFIG_STATE.get()
+    backend = str(config.get("backend") or "sapi").strip().lower()
+    voice = str(config.get("voice") or "").strip()
+    if backend not in control_state.TTS_BACKENDS:
+        backend, voice = "sapi", ""
+    wanted = (voice_override or "").strip()
+    if backend == "sapi":
+        return "sapi", wanted or voice
+    if not voice_backends.backend_ready(backend):
+        return "sapi", ""
+    if wanted:
+        matched = voice_backends.match_voice(backend, wanted)
+        if not matched:
+            available = ", ".join(voice_backends.installed_voices(backend)) or "none"
+            raise voice_errors.VoiceError(
+                f"voice '{wanted}' is not installed for {backend}; available: {available}")
+        voice = matched
+    elif voice:
+        matched = voice_backends.match_voice(backend, voice)
+        voice = matched or voice_backends.default_voice(backend)
+    else:
+        voice = voice_backends.default_voice(backend)
+    if not voice:
+        return "sapi", ""
+    return backend, voice
+
+
+def set_selection(backend: str, voice: str = "") -> dict:
+    """Validate and persist the active TTS backend/voice selection.
+
+    Returns {"backend", "voice", "available_voices"}. Raises VoiceError when the
+    backend is unknown or not installed, or the requested voice is unavailable.
+    """
+    name = (backend or "").strip().lower()
+    if name not in control_state.TTS_BACKENDS:
+        raise voice_errors.VoiceError(
+            f"unknown TTS backend '{backend}'; choose sapi, piper or silero")
+    wanted = (voice or "").strip()
+    if name == "sapi":
+        validate_speech_request("voice check", wanted, None)
+        selected = wanted
+        available = list_tts_voices()
+    else:
+        if not voice_backends.backend_ready(name):
+            if name == "piper":
+                raise voice_errors.VoiceError(
+                    f"Piper is not installed; run {voice_backends.PIPER_INSTALL_HINT}")
+            raise voice_errors.VoiceError(
+                f"Silero is not installed; run {voice_backends.SILERO_INSTALL_HINT} "
+                f"and accept its {voice_backends.SILERO_LICENSE} license")
+        available = voice_backends.installed_voices(name)
+        if wanted:
+            selected = voice_backends.match_voice(name, wanted)
+            if not selected:
+                raise voice_errors.VoiceError(
+                    f"voice '{wanted}' is not installed for {name}; available: "
+                    f"{', '.join(available)}")
+        else:
+            selected = voice_backends.default_voice(name)
+            if not selected:
+                raise voice_errors.VoiceError(f"no installed voices for {name}")
+    try:
+        control_state.TTS_CONFIG_STATE.set(name, selected)
+    except ValueError as exc:
+        raise voice_errors.VoiceError(str(exc)) from exc
+    return {"backend": name, "voice": selected,
+            "available_voices": list(available)}
+
+
 def speak(text: str, voice: str | None = None, rate: int | None = None,
           stop_check=None) -> None:
-    """Speak text aloud through Windows SAPI and block until playback finishes.
+    """Speak text aloud through the active local TTS backend until finished.
 
-    rate: integer -10..10 (0 normal; negative slower, positive faster) or None
-    to use the user's persisted HUD rate setting. Raises VoiceError for invalid
-    input, busy audio lock or SAPI failure; VoiceAborted on pause/close/HUD loss;
-    VoiceInterrupted when the user speaks over playback or presses stop.
+    The configured backend is Windows SAPI, Piper or Silero (falling back to
+    SAPI when optional files are missing). rate: integer -10..10 (0 normal;
+    negative slower, positive faster) or None to use the persisted HUD rate.
+    Raises VoiceError for invalid input, busy audio lock or synthesis failure;
+    VoiceAborted on pause/close/HUD loss; VoiceInterrupted on barge-in/manual stop.
     """
     normalized, selected_voice, rate_value = validate_speech_request(
         text, voice, rate)
     if rate_value is None:
         rate_value = control_state.RATE_STATE.get()
+    backend, effective_voice = resolve_selection(selected_voice or None)
     reason = winproc.stop_reason(stop_check)
     if reason:
         raise voice_errors.VoiceAborted(reason)
@@ -226,7 +319,11 @@ def speak(text: str, voice: str | None = None, rate: int | None = None,
         voice_store.write_activity("speaking", normalized[:100])
         try:
             try:
-                _run_tts(normalized, selected_voice, rate_value, stop_or_barge)
+                if backend == "sapi":
+                    _run_tts(normalized, effective_voice, rate_value, stop_or_barge)
+                else:
+                    _run_tts(normalized, effective_voice, rate_value, stop_or_barge,
+                             backend=backend)
             except voice_errors.VoiceAborted as exc:
                 prefix = f"{_BARGE_IN_SENTINEL}:"
                 if exc.reason.startswith(prefix):

@@ -1,6 +1,6 @@
 ---
 name: winframe
-description: "Drive the user's Windows desktop through the WinFrame MCP servers (winframe + winframe_system): HUD-gated screenshots, batch mouse/keyboard/UI Automation input, windows and programs, task panel, and local voice dialogue (voice_turn, voice_say, voice_inbox, voice_listen, voice_ask). Use for any Windows GUI task, screenshot, app/window control, or live hands-free voice conversation with the user."
+description: "Drive the user's Windows desktop through the WinFrame MCP servers (winframe + winframe_system): HUD-gated screenshots, batch mouse/keyboard/UI Automation input, windows and programs, task panel, and local voice dialogue (voice_turn, voice_say, voice_inbox, voice_listen, voice_ask, voice_set_voice). Use for any Windows GUI task, screenshot, app/window control, or live hands-free voice conversation with the user."
 ---
 
 # WinFrame MCP
@@ -128,7 +128,8 @@ Dialogue timing rules:
 - `voice_listen(timeout_seconds=20, include_queued=False)` — waits only for a
   NEW utterance captured after the call starts. Use it when you explicitly do
   not want to speak; in dialogue prefer `voice_turn`.
-- `voice_say(text, voice="", rate=None, wait=True)` — one-way TTS announcement;
+- `voice_say(text, voice="", rate=None, wait=True)` — one-way TTS announcement
+  through the active local backend (SAPI by default; optional Piper/Silero);
   works while the microphone is muted. With `wait=False` it validates the text
   and returns `QUEUED: <preview>` immediately: a singleton background worker
   plays queued chunks in order while you keep calling desktop/browser tools and
@@ -139,6 +140,17 @@ Dialogue timing rules:
   playback finishes.
 - `voice_ask(text, timeout_seconds=20)` — older speak-question-then-listen
   wrapper; prefer `voice_turn` for live dialogue.
+- `voice_set_voice(backend, voice="")` — switch the persisted local TTS
+  backend/voice for later speech calls without restarting: `sapi` (default,
+  zero download), `piper` (lightweight neural; install `piper-dmitri` ~200 MB)
+  or `silero` (neural; install `silero-baya`/`silero-xenia`). Silero requires
+  user confirmation of its **CC BY-NC-SA 4.0 non-commercial** license and is
+  never bundled in the repository. Install voices only when the user asks:
+  `python scripts/install_voice.py --voice silero-baya --accept-license` or
+  `--voice piper-dmitri` (files go to `%LOCALAPPDATA%\winframe\tts`; ~398 MB
+  for Silero baya, ~200 MB for one Piper voice). `voice_status` shows active
+  backend/voice and `tts_backends` availability, voices and licenses; missing
+  backend files fall back to SAPI automatically.
 - `voice_status()` — read-only setup diagnostics; works while paused/closed.
 
 ### Voice state rules

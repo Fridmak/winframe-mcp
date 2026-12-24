@@ -2,7 +2,7 @@
 
 ## Components
 
-- `server.py` — MCP server `winframe` (33 tools): desktop GUI control,
+- `server.py` — MCP server `winframe` (34 tools): desktop GUI control,
   helper overlays and session lifecycle wiring. Loads lazily `uiautomation`,
   `mss`, and runs OpenCV/NumPy template matching in a short-lived subprocess
   (`find_on_screen`). All tools except read-only `control_status` and
@@ -63,10 +63,17 @@
     `busy`, `model-not-ready`, HTTP 429), best-effort partial transcription,
     and `transcribe` via `winproc.run_monitored` as CLI fallback (also retried
     when Hex reports another transcription in progress).
-  - `voice_tts.py` — SAPI helper process (`--tts-worker`), speech request
-    validation (`validate_speech_request`), voice listing, `speak`
-    orchestration, audio mutex, rate override/default and manual/barge-in
-    interrupt handling.
+  - `voice_backends.py` — optional local neural TTS providers under
+    `paths.TTS_DIR`: Piper and Silero backend discovery/paths, installed voice
+    listing, voice matching/defaults, synthesis commands (`piper_tts` /
+    `silero-onnx` with SSML prosody rate for Silero and length-scale for Piper),
+    WAV playback through sounddevice, and `describe_backends()` for diagnostics.
+    Silero v5_6_ru is CC BY-NC-SA 4.0 (non-commercial) and never bundled.
+  - `voice_tts.py` — TTS worker dispatch (`--tts-worker --backend ...`), speech
+    request validation (`validate_speech_request`), `resolve_selection` /
+    `set_selection` over persisted `voice-tts.json` with SAPI fallback, SAPI
+    helper process, voice listing, `speak` orchestration, audio mutex, rate
+    mapping and manual/barge-in interrupt handling.
   - `voice_speech.py` — persistent ordered background speech queue
     (`voice-speech-queue.json`, mutexes `Local\WinFrameSpeechQueue` /
     `Local\WinFrameSpeechWorker`) and singleton `voice.py --speech-worker`
@@ -87,7 +94,8 @@
     `cleanup_startup`, CLI modes `--tts-worker`, `--tts-voices`,
     `--speech-worker`, `--daemon`.
   - `voice_tools.py` — MCP voice tool registration (`voice_turn`, `voice_say`,
-    `voice_listen`, `voice_inbox`, `voice_ask`, `voice_status`), timing
+    `voice_listen`, `voice_inbox`, `voice_ask`, `voice_set_voice`,
+    `voice_status`), timing
     metadata, recent-turn queue merging, timeout validation and error mapping,
     using callbacks for gate/audit/HUD visibility. `voice_turn` is the preferred
     one-call dialogue tool: it returns recent unconsumed speech (20 s window,
@@ -99,6 +107,10 @@
 - `install/` — installer helper scripts, the pinned Windows-MCP 0.9.1 patches,
   and `register_opencode.py`, which also copies the bundled skill
   `skills/winframe/SKILL.md` to `~/.config/opencode/skills/winframe/SKILL.md`.
+- `scripts/install_voice.py` — on-demand installer for optional TTS runtimes and
+  voices under `%LOCALAPPDATA%\winframe\tts` (`piper-dmitri` etc. or
+  `silero-baya --accept-license`), writes `voice-tts.json`, removes cache zips
+  after install and prints installed voices/sizes.
 - `skills/winframe/SKILL.md` — OpenCode agent skill for WinFrame desktop and
   live voice-dialogue workflows (HUD/control rules, `voice_turn` usage,
   timeout guidance and stopping conditions).
@@ -124,6 +136,12 @@
 - `voice-rate.json` — persistent SAPI speech rate
   (`{rate, changed_at}`, -10..10, missing/corrupt = 0); adjusted by the HUD
   «Медленнее»/«Быстрее» buttons; shown on the HUD and in `voice_status.tts_rate`.
+- `voice-tts.json` — persistent TTS backend/voice selection
+  (`{backend: sapi|piper|silero, voice, changed_at}`, missing/corrupt = SAPI);
+  changed by `voice_set_voice` or `scripts/install_voice.py`.
+- `tts/` — optional local neural TTS runtimes and models
+  (`venv/`, `models/piper`, `models/silero/v5_6_ru`); SAPI default needs no
+  files. Silero `v5_6_ru` bundle + runtime ~398 MB on disk.
 - `voice-live.json` — transient in-progress partial transcript
   (`{text, started_at, updated_at, pid}`) refreshed by the daemon while the
   user speaks; considered stale after 5 s. Returned non-consumptively as
@@ -176,8 +194,13 @@ workspace's active recording untouched.
    name. If the owner exits, a watchdog promotes another server process within
    ~2 s. HUD dragging polls the mouse button instead of `SetCapture`, so user
    drags cannot capture the agent's synthetic mouse input.
-7. Voice uses only local engines: Hex on-device transcription and Windows SAPI
-   speech. A singleton background listener captures only while control is
+7. Voice uses only local engines: Hex on-device transcription and local TTS
+   (Windows SAPI by default; optional Piper/Silero providers installed under
+   `paths.TTS_DIR` by `scripts/install_voice.py`; configured backend falls back
+   to SAPI when files are missing). `voice_set_voice` persists backend/voice in
+   `voice-tts.json` and applies to later `voice_say`/`voice_turn`/queued speech.
+   Silero v5_6_ru is CC BY-NC-SA 4.0 (non-commercial) and is never bundled in
+   the repository. A singleton background listener captures only while control is
    active, the HUD is visible and microphone input is enabled; pause/close/HUD
    loss/mute closes the microphone within one ~50 ms audio block. TTS holds
    `Local\WinFrameVoiceAudio`; while it is held, the listener switches to

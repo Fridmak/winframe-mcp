@@ -298,8 +298,12 @@ VOICE (optional local speech):
     for ordered background playback so you can keep calling desktop/browser
     tools and enqueue more chunks while speech plays (the queue stops and clears
     on barge-in, manual stop, pause/close or HUD loss; voice_status reports
-    speech_queue_pending); `voice_status` reports
-    Hex/model/microphone/daemon/inbox diagnostics.
+    speech_queue_pending); `voice_set_voice(backend, voice)` switches the
+    persisted TTS backend/voice among sapi, piper and silero without restarting
+    (optional Piper/Silero voices are installed on request with
+    scripts/install_voice.py; voice_status.tts_backends lists availability,
+    voices and licenses); `voice_status` reports Hex/model/microphone/daemon/
+    inbox and TTS backend/voice diagnostics.
   * Every USER_SAID result includes `TIMING: age_seconds=..., said_at=...` (and
     voice_inbox includes the same fields per message). Check age_seconds: a
     message older than a few seconds is queued speech from earlier, not an
@@ -1549,6 +1553,7 @@ voice_listen = _VOICE_TOOLS["voice_listen"]
 voice_inbox = _VOICE_TOOLS["voice_inbox"]
 voice_turn = _VOICE_TOOLS["voice_turn"]
 voice_ask = _VOICE_TOOLS["voice_ask"]
+voice_set_voice = _VOICE_TOOLS["voice_set_voice"]
 voice_status = _VOICE_TOOLS["voice_status"]
 
 

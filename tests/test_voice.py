@@ -15,6 +15,7 @@ import pytest
 import control_state
 import paths
 import voice_audio
+import voice_backends
 import voice_daemon
 import voice_engine
 import voice_speech
@@ -50,6 +51,10 @@ def voice_env(tmp_path, monkeypatch):
                         tmp_path / "voice-interrupt.json")
     monkeypatch.setattr(paths, "SPEECH_QUEUE_PATH",
                         tmp_path / "voice-speech-queue.json")
+    monkeypatch.setattr(paths, "TTS_CONFIG_PATH", tmp_path / "voice-tts.json")
+    monkeypatch.setattr(paths, "TTS_DIR", tmp_path / "tts")
+    monkeypatch.setattr(control_state, "TTS_CONFIG_STATE",
+                        control_state.TtsConfigState(tmp_path / "voice-tts.json"))
     monkeypatch.setattr(paths, "HUD_PATH", tmp_path / "hud.json")
     monkeypatch.setattr(paths, "ACTIVITY_PATH", tmp_path / "activity.json")
     monkeypatch.setattr(voice_speech, "SPEECH_QUEUE_MUTEX",
@@ -106,6 +111,28 @@ class FakeSD:
         if kind == "input":
             return {"name": "Fake Mic", "max_input_channels": 2, "default_samplerate": 48000}
         return {"name": "Fake Speaker", "max_output_channels": 2, "default_samplerate": 48000}
+
+
+def _install_fake_piper(voice="dmitri"):
+    python = voice_backends.venv_python()
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_bytes(b"exe")
+    model = voice_backends.piper_model_path(voice)
+    model.parent.mkdir(parents=True, exist_ok=True)
+    model.write_bytes(b"onnx")
+    voice_backends.piper_config_path(voice).write_text("{}", encoding="utf-8")
+
+
+def _install_fake_silero():
+    exe = voice_backends.silero_executable()
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"exe")
+    directory = voice_backends.silero_model_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in ("acoustic_v5_6_ru.onnx", "vocoder_v5_6_ru.onnx",
+                 "dur_predictor_v5_6_ru.onnx", "pitch_predictor_v5_6_ru.onnx",
+                 "ngram_core.onnx", "silero_stress.onnx"):
+        (directory / name).write_bytes(b"onnx")
 
 
 def _blocks(spec):
@@ -217,6 +244,152 @@ def test_speak_uses_persisted_rate_unless_explicit(voice_env, monkeypatch):
     voice_tts.speak("Привет")
     voice_tts.speak("Привет", rate=-4)
     assert seen == [3, -4]
+
+
+def test_tts_config_state_persists_validates_and_falls_back(tmp_path):
+    path = tmp_path / "voice-tts.json"
+    state = control_state.TtsConfigState(path)
+    assert state.get() == {"backend": "sapi", "voice": ""}
+    state.set("silero", "  baya  ")
+    assert control_state.TtsConfigState(path).get() == {
+        "backend": "silero", "voice": "baya"}
+    with pytest.raises(ValueError, match="unknown TTS backend"):
+        state.set("unknown")
+    with pytest.raises(ValueError, match="single-line"):
+        state.set("piper", "bad\nname")
+    path.write_text("{broken", encoding="utf-8")
+    stamp = time.time() + 5
+    os.utime(path, (stamp, stamp))
+    assert state.get() == {"backend": "sapi", "voice": ""}
+
+
+def test_voice_backends_detect_installed_models(voice_env):
+    _install_fake_piper("dmitri")
+    _install_fake_silero()
+    assert voice_backends.installed_piper_voices() == ["dmitri"]
+    assert voice_backends.backend_ready("piper") is True
+    assert voice_backends.voice_ready("piper", "dmitri") is True
+    assert voice_backends.match_voice("silero", "BAYA") == "baya"
+    assert voice_backends.match_voice("silero", "xe") == "xenia"
+    assert "baya" in voice_backends.installed_silero_voices()
+    described = voice_backends.describe_backends(sapi_voices=["Irina"])
+    assert described["sapi"]["available"] is True
+    assert described["piper"]["voices"] == ["dmitri"]
+    assert described["silero"]["available"] is True
+    assert "BY-NC-SA" in described["silero"]["license"]
+
+
+def test_voice_tts_selection_validates_and_falls_back(voice_env):
+    assert voice_tts.resolve_selection() == ("sapi", "")
+    with pytest.raises(voice_errors.VoiceError, match="not installed"):
+        voice_tts.set_selection("silero", "baya")
+    _install_fake_piper("dmitri")
+    _install_fake_silero()
+    selected = voice_tts.set_selection("piper")
+    assert selected == {"backend": "piper", "voice": "dmitri",
+                        "available_voices": ["dmitri"]}
+    assert voice_tts.resolve_selection() == ("piper", "dmitri")
+    with pytest.raises(voice_errors.VoiceError, match="not installed for piper"):
+        voice_tts.resolve_selection("missing")
+    voice_tts.set_selection("silero", "xenia")
+    assert voice_tts.resolve_selection() == ("silero", "xenia")
+    assert voice_tts.resolve_selection("baya") == ("silero", "baya")
+    voice_backends.silero_model_dir().joinpath("vocoder_v5_6_ru.onnx").unlink()
+    assert voice_tts.resolve_selection() == ("sapi", "")
+
+
+def test_speak_dispatches_to_selected_neural_backend(voice_env, monkeypatch):
+    _install_fake_silero()
+    control_state.TTS_CONFIG_STATE.set("silero", "baya")
+    control_state.RATE_STATE.set(4)
+    calls = []
+
+    def fake_run_tts(text, voice_name, rate, stop_check=None, **kwargs):
+        calls.append((text, voice_name, rate, kwargs))
+
+    monkeypatch.setattr(voice_tts, "_run_tts", fake_run_tts)
+    voice_tts.speak("Привет")
+    assert calls == [("Привет", "baya", 4, {"backend": "silero"})]
+    voice_backends.silero_executable().unlink()
+    calls.clear()
+    voice_tts.speak("Привет")
+    assert calls == [("Привет", "", 4, {})]
+
+
+def test_tts_worker_dispatches_neural_backend(voice_env, monkeypatch):
+    calls = []
+
+    def fake_play(backend, text, voice, rate):
+        calls.append((backend, text, voice, rate))
+
+    monkeypatch.setattr(voice_backends, "synthesize_and_play", fake_play)
+    assert voice_tts.tts_worker_say("Привет", "baya", 2, "silero") == 0
+    assert calls == [("silero", "Привет", "baya", 2)]
+
+    def broken(*args, **kwargs):
+        raise voice_errors.VoiceError("missing model")
+
+    monkeypatch.setattr(voice_backends, "synthesize_and_play", broken)
+    assert voice_tts.tts_worker_say("Привет", "baya", 2, "silero") == 1
+
+
+def test_voice_backends_build_synthesis_commands(voice_env, monkeypatch):
+    _install_fake_piper("dmitri")
+    _install_fake_silero()
+    seen = []
+
+    class FakeProc:
+        returncode = 0
+        stderr = b""
+
+    def fake_run(cmd, **kwargs):
+        seen.append(cmd)
+        out_index = cmd.index("--output_file") + 1 if "--output_file" in cmd else cmd.index("-o") + 1
+        out_path = Path(cmd[out_index])
+        assert not out_path.exists() or out_path.stat().st_size == 0
+        with wave.open(str(out_path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(22050)
+            w.writeframes(b"\x00\x00" * 100)
+        return FakeProc()
+
+    monkeypatch.setattr(voice_backends.subprocess, "run", fake_run)
+    piper_wav = voice_env / "piper.wav"
+    voice_backends.synthesize_piper("Привет", "dmitri", 5, piper_wav)
+    assert "-m" in seen[0] and "piper_tts" in seen[0]
+    assert "--length_scale" in seen[0]
+    assert seen[0][seen[0].index("--length_scale") + 1] == "0.800"
+    assert not (voice_env / "piper.txt").exists()
+    silero_wav = voice_env / "silero.wav"
+    voice_backends.synthesize_silero("Привет <мир>", "baya", 8, silero_wav)
+    assert "--ssml" in seen[1]
+    ssml = seen[1][seen[1].index("--ssml") + 1]
+    assert "prosody rate='x-fast'" in ssml and "&lt;мир&gt;" in ssml
+    assert seen[1][seen[1].index("--speaker") + 1] == "baya"
+
+    class FailingProc:
+        returncode = 1
+        stderr = b"boom"
+
+    monkeypatch.setattr(voice_backends.subprocess, "run", lambda *a, **k: FailingProc())
+    with pytest.raises(voice_errors.VoiceError, match="Piper synthesis failed: boom"):
+        voice_backends.synthesize_piper("Привет", "dmitri", 0, voice_env / "bad.wav")
+
+
+def test_install_voice_target_parsing():
+    import importlib.util
+
+    script = Path(__file__).resolve().parent.parent / "scripts" / "install_voice.py"
+    spec = importlib.util.spec_from_file_location("install_voice_script", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.parse_target("sapi") == ("sapi", "")
+    assert module.parse_target("piper-dmitri") == ("piper", "dmitri")
+    assert module.parse_target("silero-baya") == ("silero", "baya")
+    for bad in ("piper-nobody", "silero-custom", "unknown"):
+        with pytest.raises(SystemExit):
+            module.parse_target(bad)
 
 
 def test_rate_state_persists_clamps_and_falls_back(tmp_path):
@@ -1081,6 +1254,10 @@ def test_status_snapshot(voice_env, monkeypatch):
     assert data["inbox_pending"] == 2
     assert data["speech_queue_pending"] == 0
     assert data["speech_worker_running"] is False
+    assert data["tts_backend_active"] == "sapi"
+    assert data["tts_voice"] == ""
+    assert data["tts_backends"]["sapi"]["available"] is True
+    assert data["tts_backends"]["silero"]["available"] is False
     assert data["model"] and data["language"]
     assert data["input_error"] is None and data["output_error"] is None
     control_state.MIC_STATE.set_muted(True)
@@ -1164,6 +1341,10 @@ def server_env(tmp_path, monkeypatch):
                         tmp_path / "voice-interrupt.json")
     monkeypatch.setattr(paths, "SPEECH_QUEUE_PATH",
                         tmp_path / "voice-speech-queue.json")
+    monkeypatch.setattr(paths, "TTS_CONFIG_PATH", tmp_path / "voice-tts.json")
+    monkeypatch.setattr(paths, "TTS_DIR", tmp_path / "tts")
+    monkeypatch.setattr(control_state, "TTS_CONFIG_STATE",
+                        control_state.TtsConfigState(tmp_path / "voice-tts.json"))
     monkeypatch.setattr(voice_speech, "SPEECH_QUEUE_MUTEX",
                         f"Local\\WinFrameSpeechQueueToolTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice_speech, "SPEECH_WORKER_MUTEX",
@@ -1257,6 +1438,40 @@ def test_server_voice_listen_fresh_only_vs_include_queued(server_env, monkeypatc
     assert seen[1] is None
     age_text = queued.split("age_seconds=", 1)[1].split(",", 1)[0]
     assert float(age_text) >= 29.0
+
+
+def test_server_voice_set_voice_switches_installed_backend(server_env, monkeypatch):
+    server, _ = server_env
+    monkeypatch.setattr(voice_tts, "list_tts_voices",
+                        lambda: ["Microsoft Irina Desktop - Russian"])
+    data = json.loads(server.voice_set_voice("sapi"))
+    assert data == {"backend": "sapi", "voice": "",
+                    "available_voices": ["Microsoft Irina Desktop - Russian"]}
+    assert server.voice_set_voice("nope").startswith("error: unknown TTS backend")
+    assert "install_voice.py" in server.voice_set_voice("silero", "baya")
+    _install_fake_silero()
+    data = json.loads(server.voice_set_voice("silero", "xenia"))
+    assert data["backend"] == "silero" and data["voice"] == "xenia"
+    assert "baya" in data["available_voices"]
+    assert control_state.TTS_CONFIG_STATE.get() == {
+        "backend": "silero", "voice": "xenia"}
+    data = json.loads(server.voice_set_voice("silero"))
+    assert data["voice"] == "baya"
+
+
+def test_server_voice_status_reports_installed_neural_backend(server_env, monkeypatch):
+    server, _ = server_env
+    _install_fake_silero()
+    control_state.TTS_CONFIG_STATE.set("silero", "baya")
+    monkeypatch.setattr(voice_tts, "list_tts_voices", lambda: ["Irina"])
+    monkeypatch.setattr(voice_engine, "find_hex", lambda: "hex")
+    monkeypatch.setattr(voice_audio, "open_sd", lambda: FakeSD([]))
+    data = json.loads(server.voice_status())
+    assert data["tts_backend_active"] == "silero"
+    assert data["tts_voice"] == "baya"
+    assert "baya" in data["tts_voices"]
+    assert data["tts_backends"]["silero"]["available"] is True
+    assert data["tts_backends"]["sapi"]["voices"] == ["Irina"]
 
 
 def test_server_voice_say_wait_false_queues_without_speaking(server_env, monkeypatch):

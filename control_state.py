@@ -183,6 +183,65 @@ class RateState:
 
 RATE_STATE = RateState()
 
+TTS_BACKENDS = ("sapi", "piper", "silero")
+
+
+class TtsConfigState:
+    """Persistent TTS backend and voice selection stored in ``voice-tts.json``.
+
+    Missing or corrupt files fall back to Windows SAPI with the default voice;
+    unknown backend names are rejected before writing.
+    """
+
+    def __init__(self, path: Path | None = None):
+        self.path = Path(path) if path is not None else paths.TTS_CONFIG_PATH
+        self._lock = threading.Lock()
+        self._cache: tuple[float, dict] | None = None
+
+    def _read(self) -> dict:
+        try:
+            mtime = self.path.stat().st_mtime
+        except FileNotFoundError:
+            return {"backend": "sapi", "voice": ""}
+        if self._cache and self._cache[0] == mtime:
+            return dict(self._cache[1])
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            backend = str(data["backend"]).strip().lower()
+            if backend not in TTS_BACKENDS:
+                raise ValueError("unknown backend")
+            voice = str(data.get("voice") or "").strip()[:80]
+        except (OSError, ValueError, KeyError, TypeError):
+            backend, voice = "sapi", ""
+        result = {"backend": backend, "voice": voice}
+        self._cache = (mtime, result)
+        return dict(result)
+
+    def get(self) -> dict:
+        """Return the configured {"backend", "voice"} selection, defaulting to SAPI."""
+        return self._read()
+
+    def set(self, backend: str, voice: str = "") -> dict:
+        """Persist backend and voice; raises ValueError on unsupported backend or bad voice."""
+        name = str(backend or "").strip().lower()
+        if name not in TTS_BACKENDS:
+            raise ValueError(f"unknown TTS backend: {backend}")
+        selected = str(voice or "").strip()
+        if len(selected) > 80 or any(c in selected for c in "\r\n\x00"):
+            raise ValueError("voice must be a short single-line name")
+        result = {"backend": name, "voice": selected}
+        with self._lock:
+            atomic_io.write_json(self.path, {
+                "backend": name,
+                "voice": selected,
+                "changed_at": time.time(),
+            })
+            self._cache = None
+        return dict(result)
+
+
+TTS_CONFIG_STATE = TtsConfigState()
+
 
 def request_speech_interrupt(source: str = "manual") -> None:
     """Ask an in-flight SAPI utterance to stop at its next monitor tick.

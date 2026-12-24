@@ -80,7 +80,7 @@ if (-not $HexCmd) {
 if ($HexCmd) {
     $HexPath = $HexCmd.Source
     if (-not $HexPath) { $HexPath = $HexCmd.FullName }
-    Write-Host "Voice: Hex detected at $HexPath; voice_say uses Windows SAPI, voice_turn/voice_listen/voice_ask use Hex (local model)."
+    Write-Host "Voice: Hex detected at $HexPath; SAPI is default; optional Piper/Silero voices via scripts\install_voice.py (--voice silero-baya --accept-license)."
 } else {
     Write-Host "Voice: Hex not found; voice_say still works with Windows SAPI. Install Hex from https://anoma.ly/hex/windows for voice_turn/voice_listen/voice_ask."
 }

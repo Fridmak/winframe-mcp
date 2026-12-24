@@ -21,6 +21,7 @@ import time
 
 import control_state
 import voice_audio
+import voice_backends
 import voice_daemon
 import voice_engine
 import voice_errors
@@ -194,8 +195,21 @@ def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=None,
 
 def status() -> dict:
     """Return a JSON-serializable snapshot of local voice configuration and devices."""
+    config = control_state.TTS_CONFIG_STATE.get()
+    try:
+        active_backend, active_voice = voice_tts.resolve_selection()
+    except Exception:
+        active_backend, active_voice = "sapi", ""
+    backend_labels = {
+        "sapi": "Windows SAPI",
+        "piper": "Piper local neural TTS",
+        "silero": "Silero local neural TTS",
+    }
     result: dict = {
-        "tts_backend": "Windows SAPI",
+        "tts_backend": backend_labels.get(active_backend, active_backend),
+        "tts_backend_active": active_backend,
+        "tts_backend_configured": config["backend"],
+        "tts_voice": active_voice,
         "stt_backend": "Hex local transcription",
         "model": None,
         "language": None,
@@ -203,6 +217,7 @@ def status() -> dict:
         "hex_version": None,
         "hex_error": None,
         "tts_voices": [],
+        "tts_backends": {},
         "microphone": None,
         "output": None,
         "input_error": None,
@@ -252,7 +267,16 @@ def status() -> dict:
             pass
     except voice_errors.VoiceError as exc:
         result["hex_error"] = str(exc)
-    result["tts_voices"] = voice_tts.list_tts_voices()
+    sapi_voices = voice_tts.list_tts_voices()
+    if active_backend == "sapi":
+        result["tts_voices"] = sapi_voices
+    else:
+        result["tts_voices"] = voice_backends.installed_voices(active_backend)
+    try:
+        result["tts_backends"] = voice_backends.describe_backends(
+            sapi_voices=sapi_voices)
+    except Exception:
+        result["tts_backends"] = {}
     try:
         sd = voice_audio.open_sd()
         try:
@@ -289,12 +313,13 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tts-voices", action="store_true")
     parser.add_argument("--speech-worker", action="store_true")
     parser.add_argument("--daemon", action="store_true")
+    parser.add_argument("--backend", default="sapi")
     parser.add_argument("--voice", default="")
     parser.add_argument("--rate", type=int, default=0)
     args = parser.parse_args(argv)
     if args.tts_worker:
         text = sys.stdin.buffer.read().decode("utf-8", "replace")
-        return voice_tts.tts_worker_say(text, args.voice, args.rate)
+        return voice_tts.tts_worker_say(text, args.voice, args.rate, args.backend)
     if args.tts_voices:
         return voice_tts.tts_worker_voices()
     if args.speech_worker:

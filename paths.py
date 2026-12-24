@@ -16,6 +16,8 @@ MIC_STATE_PATH = STATE_DIR / "voice-mute.json"
 RATE_STATE_PATH = STATE_DIR / "voice-rate.json"
 SPEECH_INTERRUPT_PATH = STATE_DIR / "voice-interrupt.json"
 SPEECH_QUEUE_PATH = STATE_DIR / "voice-speech-queue.json"
+TTS_CONFIG_PATH = STATE_DIR / "voice-tts.json"
+TTS_DIR = STATE_DIR / "tts"
 
 VOICE_STATE_PATH = STATE_DIR / "voice.json"
 VOICE_LIVE_PATH = STATE_DIR / "voice-live.json"
