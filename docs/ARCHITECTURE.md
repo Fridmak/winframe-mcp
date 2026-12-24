@@ -52,8 +52,8 @@
   - `voice_audio.py` — `sounddevice` capture, noise-floor calibration and soft
     spectral noise gate before transcription, VAD utterance recording with
     `flush_on_mute`, periodic `on_partial` snapshots for live text,
-    `trim_partial_frames` bounding partials to the last 12 s
-    (`PARTIAL_WINDOW_SECONDS`), WAV encoding. Trailing silence defaults to
+    `trim_partial_frames` bounding partials to the last 6 s
+    (`PARTIAL_WINDOW_SECONDS`, snapshots every `PARTIAL_INTERVAL_SECONDS` = 0.5 s), WAV encoding. Trailing silence defaults to
     1.6 s (`DEFAULT_SILENCE_SECONDS`, overridable via
     `WINFRAME_VOICE_SILENCE_SECONDS`, 0.4..5 s) so natural pauses do not split
     an utterance.
@@ -68,8 +68,8 @@
     interrupt handling.
   - `voice_daemon.py` — singleton background listener (`--daemon`, mutex
     `Local\WinFrameVoiceDaemon`): ambient capture, HUD heartbeat, barge-in
-    monitor, one-slot live partial transcription (~1 s snapshots from the last
-    `PARTIAL_WINDOW_SECONDS` of speech, `… ` prefix when truncated,
+    monitor, one-slot live partial transcription (0.5 s snapshots from the last
+    `PARTIAL_WINDOW_SECONDS` = 6 s of speech, `… ` prefix when truncated,
     generation-guarded so stale jobs cannot overwrite newer speech, also
     published during barge-in), tentative short captures, async final
     transcription jobs into the inbox (serialized behind `_PARTIAL_LOCK` so
@@ -224,8 +224,10 @@ fallback ~0.67-0.87 s) + 0.05 s inbox polling (+0.25 s cooldown before
 `voice_turn`/`voice_ask` listens). `voice_turn` returns pending speech from the
 last 20 s immediately without a cooldown, so interruptions heard while the
 agent was thinking do not add latency. While the user is still speaking, live partials refresh
-roughly once per second (`PARTIAL_INTERVAL_SECONDS`) in a single background
-slot, so no extra model work piles up if inference is slower. Longer perceived
+every `PARTIAL_INTERVAL_SECONDS` (0.5 s) from the last
+`PARTIAL_WINDOW_SECONDS` (6 s) of speech in a single background slot, so no
+extra model work piles up if inference is slower and the HUD stays about a
+second behind the speaker. Longer perceived
 delays (age_seconds in the tens of seconds) came from the agent not polling
 `voice_inbox` while busy, not from audio capture: MCP is pull-based and cannot
 interrupt model text generation, though it can stop TTS via barge-in.

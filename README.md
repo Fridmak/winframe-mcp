@@ -46,8 +46,8 @@ Two local MCP servers:
   background noise floor and applies a soft spectral gate before transcription,
   so steady ambient noise neither triggers listening nor pollutes transcripts.
   While the user is still speaking,
-  a best-effort live partial transcript is refreshed about once per second
-  from the last ~12 s of speech (prefixed with `… ` when truncated, so long
+  a best-effort live partial transcript is refreshed about every half second
+  from the last ~6 s of speech (prefixed with `… ` when truncated, so long
   monologues keep updating); the HUD shows `Слушаю: …`, and `voice_inbox`
   returns it in the non-consuming `live` field. In live dialogue `voice_turn(say="...", timeout_seconds=15)` is
   the preferred one-call turn: it first returns unconsumed speech from the last
