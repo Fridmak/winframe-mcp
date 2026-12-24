@@ -559,6 +559,34 @@ def test_daemon_transcribe_job_discards_on_pause(voice_env, monkeypatch):
     assert not path.exists()
 
 
+def test_daemon_transcribe_job_waits_for_partial_lock(voice_env, monkeypatch):
+    monkeypatch.setattr(voice_daemon, "gate_reason", lambda: None)
+    monkeypatch.setattr(voice_engine, "resolve_model", lambda: "gigaam_v3")
+    monkeypatch.setattr(voice_engine, "resolve_language", lambda: "ru")
+    called = threading.Event()
+
+    def fake_fast(*args, **kwargs):
+        called.set()
+        return "после partial"
+
+    monkeypatch.setattr(voice_engine, "transcribe_fast", fake_fast)
+    path = voice_env / "lock.wav"
+    path.write_bytes(b"RIFF")
+    assert voice_daemon._TRANSCRIBE_SLOTS.acquire(blocking=False)
+    assert voice_daemon._PARTIAL_LOCK.acquire(blocking=False)
+    worker = threading.Thread(
+        target=voice_daemon.transcribe_job, args=(path, time.time()), daemon=True)
+    try:
+        worker.start()
+        time.sleep(0.05)
+        assert not called.is_set()
+    finally:
+        voice_daemon._PARTIAL_LOCK.release()
+    worker.join(timeout=2)
+    assert called.is_set()
+    assert [m["text"] for m in voice.inbox()] == ["после partial"]
+
+
 def test_daemon_barge_in_interrupts_after_two_seconds_and_queues(voice_env, monkeypatch):
     class InlineThread:
         def __init__(self, target, args=(), kwargs=None, **kwargs_extra):
@@ -741,6 +769,49 @@ def test_transcribe_fast_falls_back_to_cli(voice_env, monkeypatch):
                         lambda *a, **k: (_ for _ in ()).throw(voice_errors.NoSpeech()))
     with pytest.raises(voice_errors.NoSpeech):
         voice_engine.transcribe_fast(str(path), "gigaam_v3", "ru")
+
+
+def test_transcribe_fast_retries_local_api_when_hex_busy(voice_env, monkeypatch):
+    path = voice_env / "clip.wav"
+    path.write_bytes(b"RIFF")
+    calls = []
+
+    def flaky_api(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise voice_errors.VoiceError(
+                "Hex local API transcription failed (HTTP 429): queue-full")
+        return "готово"
+
+    monkeypatch.setattr(voice_engine, "transcribe_local_api", flaky_api)
+    monkeypatch.setattr(voice_engine.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(voice_engine, "transcribe",
+                        lambda *a, **k: pytest.fail("must not fall back to CLI"))
+    assert voice_engine.transcribe_fast(str(path), "gigaam_v3", "ru") == "готово"
+    assert len(calls) == 2
+
+
+def test_transcribe_fast_retries_cli_when_hex_busy(voice_env, monkeypatch):
+    path = voice_env / "clip.wav"
+    path.write_bytes(b"RIFF")
+    monkeypatch.setattr(
+        voice_engine, "transcribe_local_api",
+        lambda *a, **k: (_ for _ in ()).throw(
+            voice_errors.VoiceError("Hex local API is not available")))
+    calls = []
+
+    def flaky_cli(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise voice_errors.VoiceError(
+                "Hex transcription failed (exit 1): hex: Hex is busy with "
+                "another transcription; try again.")
+        return "из CLI"
+
+    monkeypatch.setattr(voice_engine, "transcribe", flaky_cli)
+    monkeypatch.setattr(voice_engine.time, "sleep", lambda seconds: None)
+    assert voice_engine.transcribe_fast(str(path), "gigaam_v3", "ru") == "из CLI"
+    assert len(calls) == 2
 
 
 def test_transcribe_partial_is_best_effort(voice_env, monkeypatch):

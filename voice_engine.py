@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +17,9 @@ import winproc
 TRANSCRIBE_TIMEOUT_SECONDS = 60.0
 LOCAL_API_TIMEOUT_SECONDS = 4.0
 LOCAL_TRANSCRIBE_TIMEOUT_SECONDS = 20.0
+LOCAL_API_BUSY_RETRIES = 8
+CLI_BUSY_RETRIES = 4
+TRANSCRIBE_BUSY_RETRY_SECONDS = 0.3
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
 _LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$")
@@ -194,26 +198,56 @@ def transcribe(wav_path: str, model: str, language: str, stop_check=None) -> str
     return text
 
 
-def transcribe_fast(wav_path: str, model: str, language: str, stop_check=None) -> str:
-    """Transcribe via the running Hex local API, falling back to the CLI.
+def _hex_busy_error(exc: Exception) -> bool:
+    """Return whether a Hex error means another transcription occupies the engine."""
+    text = str(exc).casefold()
+    return any(token in text for token in (
+        "busy", "queue-full", "queue full", "another transcription",
+        "model-not-ready", "429", "transcription-in-progress"))
 
-    Use for final utterances where low latency matters. Raises VoiceError,
-    VoiceAborted or NoSpeech with the same contract as transcribe.
+
+def transcribe_fast(wav_path: str, model: str, language: str, stop_check=None) -> str:
+    """Transcribe via the local API (retrying busy) with CLI busy-retry fallback.
+
+    Use for final utterances where low latency matters and partial snapshots
+    may still be finishing. Raises VoiceError, VoiceAborted or NoSpeech with
+    the same contract as transcribe.
     """
     reason = winproc.stop_reason(stop_check)
     if reason:
         raise voice_errors.VoiceAborted(reason)
-    try:
-        wav_bytes = Path(wav_path).read_bytes()
-        text = transcribe_local_api(wav_bytes, model, language)
-    except voice_errors.NoSpeech:
-        raise
-    except Exception:
-        return transcribe(wav_path, model, language, stop_check=stop_check)
-    reason = winproc.stop_reason(stop_check)
-    if reason:
-        raise voice_errors.VoiceAborted(reason)
-    return text
+    wav_bytes = Path(wav_path).read_bytes()
+    for attempt in range(LOCAL_API_BUSY_RETRIES + 1):
+        reason = winproc.stop_reason(stop_check)
+        if reason:
+            raise voice_errors.VoiceAborted(reason)
+        try:
+            text = transcribe_local_api(wav_bytes, model, language)
+            reason = winproc.stop_reason(stop_check)
+            if reason:
+                raise voice_errors.VoiceAborted(reason)
+            return text
+        except voice_errors.NoSpeech:
+            raise
+        except Exception as exc:
+            if (_hex_busy_error(exc)
+                    and attempt < LOCAL_API_BUSY_RETRIES):
+                time.sleep(TRANSCRIBE_BUSY_RETRY_SECONDS)
+                continue
+            break
+    for attempt in range(CLI_BUSY_RETRIES + 1):
+        reason = winproc.stop_reason(stop_check)
+        if reason:
+            raise voice_errors.VoiceAborted(reason)
+        try:
+            return transcribe(wav_path, model, language, stop_check=stop_check)
+        except voice_errors.NoSpeech:
+            raise
+        except voice_errors.VoiceError as exc:
+            if _hex_busy_error(exc) and attempt < CLI_BUSY_RETRIES:
+                time.sleep(TRANSCRIBE_BUSY_RETRY_SECONDS)
+                continue
+            raise
 
 
 def transcribe_partial(wav_path: str, model: str, language: str) -> str:

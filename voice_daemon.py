@@ -26,6 +26,7 @@ BARGE_IN_SPEECH_SECONDS = 2.0
 TENTATIVE_KEEP_SECONDS = 10.0
 MAX_TENTATIVE_CAPTURES = 6
 LIVE_PARTIAL_MIN_SECONDS = 0.4
+FINAL_PARTIAL_LOCK_TIMEOUT_SECONDS = 20.0
 
 DAEMON_MUTEX_NAME = "Local\\WinFrameVoiceDaemon"
 DAEMON_LAUNCH_MUTEX_NAME = "Local\\WinFrameVoiceDaemonLaunch"
@@ -300,7 +301,16 @@ def transcribe_job(wav_path: Path, started_at: float) -> None:
     Microphone mute does not discard speech captured before the user pressed
     mute; only pause/close/HUD loss cancels the transcription.
     """
+    lock_held = False
     try:
+        gate = gate_reason()
+        if gate:
+            log_daemon(f"final_transcribe_aborted gate={gate}")
+            return
+        if not _PARTIAL_LOCK.acquire(timeout=FINAL_PARTIAL_LOCK_TIMEOUT_SECONDS):
+            log_daemon("final_transcribe_partial_lock_timeout")
+            return
+        lock_held = True
         gate = gate_reason()
         if gate:
             log_daemon(f"final_transcribe_aborted gate={gate}")
@@ -328,6 +338,8 @@ def transcribe_job(wav_path: Path, started_at: float) -> None:
             wav_path.unlink()
         except OSError:
             pass
+        if lock_held:
+            _PARTIAL_LOCK.release()
         _TRANSCRIBE_SLOTS.release()
 
 

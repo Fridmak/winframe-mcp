@@ -57,17 +57,20 @@
     pauses do not split an utterance.
   - `voice_engine.py` — Hex model/language resolution from env/Hex settings,
     Hex CLI discovery, fast local API transcription (`POST /transcriptions`
-    with the owner-only discovery token), best-effort partial transcription,
-    and `transcribe` via `winproc.run_monitored` as CLI fallback.
+    with the owner-only discovery token) with busy retries (`queue-full`,
+    `busy`, `model-not-ready`, HTTP 429), best-effort partial transcription,
+    and `transcribe` via `winproc.run_monitored` as CLI fallback (also retried
+    when Hex reports another transcription in progress).
   - `voice_tts.py` — SAPI helper process (`--tts-worker`), voice listing,
     `speak` orchestration, audio mutex, rate override/default and manual/barge-in
     interrupt handling.
   - `voice_daemon.py` — singleton background listener (`--daemon`, mutex
     `Local\WinFrameVoiceDaemon`): ambient capture, HUD heartbeat, barge-in
     monitor, one-slot live partial transcription (~1 s snapshots, generation-
-    guarded so stale jobs cannot overwrite newer speech), tentative short
-    captures, async final transcription jobs into the inbox, stale-version
-    replacement via `voice-daemon.json`.
+    guarded so stale jobs cannot overwrite newer speech, also published during
+    barge-in), tentative short captures, async final transcription jobs into
+    the inbox (serialized behind `_PARTIAL_LOCK` so they never race a partial
+    transcription for Hex), stale-version replacement via `voice-daemon.json`.
   - `voice.py` — thin facade and CLI dispatcher: `inbox`/`listen_message`/
     `status`/`cleanup_startup`, CLI modes `--tts-worker`, `--tts-voices`,
     `--daemon`.
@@ -180,8 +183,10 @@ workspace's active recording untouched.
    waits for fresh speech from the turn start (barge-in and speech during TTS
    count). The silence deadline is extended while a fresh live partial is
    active (barge-in publishes partials too) plus `FINAL_TRANSCRIPT_GRACE_SECONDS`
-   for the final transcript, so long utterances never time out mid-speech. MCP
-   is pull-based, so speech is handled when the agent calls
+   (15 s) for the final transcript, so long utterances never time out
+   mid-speech. Final transcription waits for any in-flight partial job and
+   retries Hex busy responses (`queue-full`/`busy`) in both the local API and
+   CLI paths. MCP is pull-based, so speech is handled when the agent calls
    `voice_turn`/`voice_inbox`/`voice_listen` (MCP cannot interrupt the model
    mid-turn for text generation, only stop its TTS). No audio or transcript
    leaves the PC.

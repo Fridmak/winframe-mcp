@@ -111,7 +111,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 Скрипт создаёт `.venv`, ставит зависимости, ставит и патчит `windows-mcp==0.9.1`,
 прописывает оба сервера в `~/.config/opencode/opencode.json` (с бэкапом
 `.bak-mcp-install`), копирует скилл агента в
-`~/.config/opencode/skills/winframe/SKILL.md`, запускает тесты (167).
+`~/.config/opencode/skills/winframe/SKILL.md`, запускает тесты (170).
 
 Файлы состояния лежат в `%LOCALAPPDATA%\winframe`: `control-state.json`,
 `hud.json`, `activity.json`, `hud-pos.json`, временные `voice.json`,
