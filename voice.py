@@ -39,6 +39,7 @@ import killswitch
 
 VOICE_STATE_PATH = killswitch.STATE_DIR / "voice.json"
 VOICE_INBOX_PATH = killswitch.STATE_DIR / "voice-inbox.json"
+DAEMON_STATUS_PATH = killswitch.STATE_DIR / "voice-daemon.json"
 TMP_DIR = killswitch.STATE_DIR / "voice-tmp"
 
 MAX_SPEAK_CHARS = 1500
@@ -60,6 +61,7 @@ BARGE_IN_SPEECH_SECONDS = 2.0
 _AUDIO_MUTEX_NAME = "Local\\WinFrameVoiceAudio"
 _INBOX_MUTEX_NAME = "Local\\WinFrameVoiceInbox"
 _DAEMON_MUTEX_NAME = "Local\\WinFrameVoiceDaemon"
+_DAEMON_LAUNCH_MUTEX_NAME = "Local\\WinFrameVoiceDaemonLaunch"
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
 _LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$")
 
@@ -418,18 +420,119 @@ def daemon_running() -> bool:
     return existed
 
 
-def ensure_daemon() -> bool:
-    """Start the detached background listener if it is not already running."""
-    if daemon_running():
-        return True
+def _code_mtime() -> float:
     try:
-        subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--daemon"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, close_fds=True,
-            creationflags=_create_no_window(),
-        )
-        return True
+        return Path(__file__).resolve().stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _read_daemon_status() -> dict | None:
+    try:
+        data = json.loads(DAEMON_STATUS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_daemon_status() -> None:
+    try:
+        DAEMON_STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = DAEMON_STATUS_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"pid": os.getpid(),
+                                   "started_at": time.time(),
+                                   "code_mtime": _code_mtime()}), encoding="utf-8")
+        os.replace(tmp, DAEMON_STATUS_PATH)
+    except OSError:
+        pass
+
+
+def _clear_daemon_status() -> None:
+    try:
+        data = _read_daemon_status()
+        if data and int(data.get("pid") or 0) == os.getpid():
+            DAEMON_STATUS_PATH.unlink()
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _find_daemon_processes() -> list:
+    """Find running voice.py --daemon processes (including the venv launcher pair)."""
+    try:
+        import psutil
+    except Exception:
+        return []
+    found = []
+    me = os.getpid()
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            cmdline = proc.info.get("cmdline") or []
+            args = [str(arg) for arg in cmdline]
+            if proc.pid == me:
+                continue
+            has_script = any(a.replace("\\", "/").endswith("/voice.py") for a in args)
+            if has_script and "--daemon" in args:
+                found.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        except Exception:
+            continue
+    return found
+
+
+@contextlib.contextmanager
+def _daemon_launch_lock():
+    kernel32 = _kernel32()
+    deadline = time.monotonic() + 3.0
+    while True:
+        handle = kernel32.CreateMutexW(None, 0, _DAEMON_LAUNCH_MUTEX_NAME)
+        if not handle:
+            raise VoiceError("could not create the WinFrame voice daemon launch mutex")
+        if ctypes.get_last_error() != 183:
+            break
+        kernel32.CloseHandle(handle)
+        if time.monotonic() >= deadline:
+            raise VoiceError("voice daemon launch is busy; try again")
+        time.sleep(0.02)
+    try:
+        yield
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def ensure_daemon() -> bool:
+    """Start the detached background listener, replacing a stale code version."""
+    try:
+        with _daemon_launch_lock():
+            current_mtime = _code_mtime()
+            if daemon_running():
+                status = _read_daemon_status()
+                try:
+                    status_mtime = float(status.get("code_mtime") or 0) if status else 0.0
+                except (TypeError, ValueError):
+                    status_mtime = 0.0
+                if status and abs(status_mtime - current_mtime) < 1e-6:
+                    return True
+                # Code changed (or a pre-versioning daemon is alive): replace it.
+                stale = _find_daemon_processes()
+                for proc in stale:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                if stale:
+                    deadline = time.monotonic() + 1.5
+                    while daemon_running() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                if daemon_running():
+                    return False
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "--daemon"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, close_fds=True,
+                creationflags=_create_no_window(),
+            )
+            return True
     except Exception:
         return False
 
@@ -611,6 +714,7 @@ def _daemon_loop() -> int:
     if ctypes.get_last_error() == 183:
         kernel32.CloseHandle(handle)
         return 0
+    _write_daemon_status()
     hidden_since: float | None = None
     try:
         while True:
@@ -677,6 +781,7 @@ def _daemon_loop() -> int:
                              name="voice-transcribe", daemon=True).start()
     finally:
         _clear_ambient_state()
+        _clear_daemon_status()
         kernel32.CloseHandle(handle)
 
 

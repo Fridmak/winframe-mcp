@@ -65,9 +65,11 @@
 - `voice-inbox.json` — shared queue of up to 20 background transcripts
   (`{id, text, created_at, duration}`), oldest first; serialized by
   `Local\WinFrameVoiceInbox` and consumed by `voice_inbox`/`voice_listen`.
-- `voice-interrupt.json` — transient `{at, pid}` request that stops an
+- `voice-interrupt.json` — transient `{at, pid, source}` request that stops an
   in-flight SAPI utterance; written by barge-in, `Ctrl+Alt+S` or the HUD
   stop-speech button and removed by `speak` when it finishes.
+- `voice-daemon.json` — listener `pid`, `started_at` and `code_mtime` stamp;
+  `ensure_daemon` replaces a running listener whose `voice.py` version changed.
 - `voice-tmp/` — short-lived WAV recordings; each file is deleted in `finally`
   and leftovers older than 1 h are removed at server startup.
 - `tray-active.ico`, `tray-paused.ico`.

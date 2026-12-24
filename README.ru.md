@@ -72,15 +72,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 Скрипт создаёт `.venv`, ставит зависимости, ставит и патчит `windows-mcp==0.9.1`,
 прописывает оба сервера в `~/.config/opencode/opencode.json` (с бэкапом
-`.bak-mcp-install`), запускает тесты (132).
+`.bak-mcp-install`), запускает тесты (133).
 
 Файлы состояния лежат в `%LOCALAPPDATA%\winframe`: `control-state.json`,
 `hud.json`, `activity.json`, `hud-pos.json`, временные `voice.json` и
 `voice-tmp/` (WAV удаляется после каждого вызова, старые записи старше часа
 чистятся при старте), постоянный `voice-mute.json` (выключатель микрофона
 пользователем), `voice-inbox.json` (общая очередь до 20 фоновых расшифровок),
-временный `voice-interrupt.json` (запрос остановки речи) и иконки трея.
-`actions.log` в папке репозитория ротируется автоматически.
+временный `voice-interrupt.json` (запрос остановки речи), `voice-daemon.json`
+(pid и версия кода слушателя для замены устаревшего процесса после обновления) и
+иконки трея. `actions.log` в папке репозитория ротируется автоматически.
 
 Для голосового ввода нужен установленный [Hex для Windows](https://anoma.ly/hex/windows)
 с локальной моделью распознавания: скрипт Hex не ставит и модели не скачивает.

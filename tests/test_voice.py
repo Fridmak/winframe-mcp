@@ -20,6 +20,7 @@ import voice
 def voice_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice, "VOICE_STATE_PATH", tmp_path / "voice.json")
     monkeypatch.setattr(voice, "VOICE_INBOX_PATH", tmp_path / "voice-inbox.json")
+    monkeypatch.setattr(voice, "DAEMON_STATUS_PATH", tmp_path / "voice-daemon.json")
     monkeypatch.setattr(voice, "TMP_DIR", tmp_path / "voice-tmp")
     monkeypatch.setattr(voice, "_AUDIO_MUTEX_NAME",
                         f"Local\\WinFrameVoiceTest-{os.getpid()}-{tmp_path.name}")
@@ -27,6 +28,8 @@ def voice_env(tmp_path, monkeypatch):
                         f"Local\\WinFrameInboxTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice, "_DAEMON_MUTEX_NAME",
                         f"Local\\WinFrameDaemonTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice, "_DAEMON_LAUNCH_MUTEX_NAME",
+                        f"Local\\WinFrameDaemonLaunchTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice, "ensure_daemon", lambda: True)
     monkeypatch.setattr(killswitch, "SPEECH_INTERRUPT_PATH",
                         tmp_path / "voice-interrupt.json")
@@ -321,6 +324,15 @@ def test_inbox_collects_trims_consumes_and_peeks(voice_env):
     assert voice.inbox_count() == 0
 
 
+def test_daemon_status_roundtrip(voice_env):
+    voice._write_daemon_status()
+    status = voice._read_daemon_status()
+    assert status["pid"] == os.getpid()
+    assert status["code_mtime"] == voice._code_mtime()
+    voice._clear_daemon_status()
+    assert voice._read_daemon_status() is None
+
+
 def test_daemon_control_and_capture_reasons(voice_env, monkeypatch):
     monkeypatch.setattr(voice, "_hud_visible", lambda: True)
     assert voice._daemon_control_reason() is None
@@ -537,6 +549,7 @@ def server_env(tmp_path, monkeypatch):
     monkeypatch.setattr(server.win32api, "GetCursorPos", lambda: (500, 500))
     monkeypatch.setattr(voice, "VOICE_STATE_PATH", tmp_path / "voice.json")
     monkeypatch.setattr(voice, "VOICE_INBOX_PATH", tmp_path / "voice-inbox.json")
+    monkeypatch.setattr(voice, "DAEMON_STATUS_PATH", tmp_path / "voice-daemon.json")
     monkeypatch.setattr(voice, "TMP_DIR", tmp_path / "voice-tmp")
     monkeypatch.setattr(voice, "_AUDIO_MUTEX_NAME",
                         f"Local\\WinFrameVoiceToolTest-{os.getpid()}-{tmp_path.name}")
@@ -544,6 +557,8 @@ def server_env(tmp_path, monkeypatch):
                         f"Local\\WinFrameInboxToolTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice, "_DAEMON_MUTEX_NAME",
                         f"Local\\WinFrameDaemonToolTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice, "_DAEMON_LAUNCH_MUTEX_NAME",
+                        f"Local\\WinFrameDaemonLaunchToolTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice, "ensure_daemon", lambda: True)
     monkeypatch.setattr(killswitch, "SPEECH_INTERRUPT_PATH",
                         tmp_path / "voice-interrupt.json")

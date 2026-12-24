@@ -100,7 +100,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (132 tests).
+4. runs the test suite (133 tests).
 
 ## Requirements
 
@@ -130,8 +130,9 @@ State files live in `%LOCALAPPDATA%\winframe`:
 stale recordings older than 1 h are cleaned at server startup), persistent
 `voice-mute.json` (user microphone mute), `voice-inbox.json` (shared queue of
 up to 20 background transcripts), transient `voice-interrupt.json` (stop
-request), plus tray icons. `actions.log` in the repo directory is rotated
-automatically.
+request) and `voice-daemon.json` (listener pid/code stamp used to replace a
+stale listener after updates), plus tray icons. `actions.log` in the repo
+directory is rotated automatically.
 
 ## Limitations
 
