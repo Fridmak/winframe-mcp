@@ -46,6 +46,7 @@ def cleanup_startup() -> None:
         if (not voice_tts.audio_lock_busy()
                 and not voice_daemon.daemon_running()):
             voice_store.clear_activity()
+            voice_store.clear_live()
     except Exception:
         pass
     voice_store.cleanup_temp()
@@ -182,6 +183,7 @@ def status() -> dict:
         "daemon_running": False,
         "inbox_pending": 0,
         "activity": voice_store.read_activity(),
+        "live": voice_store.read_live(),
     }
     try:
         result["microphone_muted"] = control_state.MIC_STATE.is_muted()

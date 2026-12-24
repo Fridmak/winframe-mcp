@@ -28,6 +28,7 @@ import voice_errors
 @pytest.fixture
 def voice_env(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "VOICE_STATE_PATH", tmp_path / "voice.json")
+    monkeypatch.setattr(paths, "VOICE_LIVE_PATH", tmp_path / "voice-live.json")
     monkeypatch.setattr(paths, "VOICE_INBOX_PATH", tmp_path / "voice-inbox.json")
     monkeypatch.setattr(paths, "DAEMON_STATUS_PATH", tmp_path / "voice-daemon.json")
     monkeypatch.setattr(paths, "VOICE_TMP_DIR", tmp_path / "voice-tmp")
@@ -260,6 +261,18 @@ def test_interrupt_request_must_be_fresh(voice_env):
 
 
 # ------------------------------------------------------------------- listening
+def test_endpoint_silence_seconds_env_and_default(monkeypatch):
+    monkeypatch.delenv(voice_audio.SILENCE_ENV, raising=False)
+    assert voice_audio.DEFAULT_SILENCE_SECONDS == 1.6
+    assert voice_audio.endpoint_silence_seconds() == 1.6
+    monkeypatch.setenv(voice_audio.SILENCE_ENV, "2.5")
+    assert voice_audio.endpoint_silence_seconds() == 2.5
+    monkeypatch.setenv(voice_audio.SILENCE_ENV, "0.05")
+    assert voice_audio.endpoint_silence_seconds() == voice_audio.MIN_SILENCE_SECONDS
+    monkeypatch.setenv(voice_audio.SILENCE_ENV, "bad")
+    assert voice_audio.endpoint_silence_seconds() == 1.6
+
+
 def test_record_wav_vad_writes_audio_and_releases_mic(voice_env, monkeypatch):
     fake = FakeSD(_blocks([(0.0, 3), (0.03, 6), (0.0, 20)]))
     monkeypatch.setattr(voice_audio, "open_sd", lambda: fake)
@@ -269,6 +282,31 @@ def test_record_wav_vad_writes_audio_and_releases_mic(voice_env, monkeypatch):
     with wave.open(str(path), "rb") as wav:
         assert wav.getframerate() == voice_audio.SAMPLE_RATE
         assert 0.6 <= wav.getnframes() / wav.getframerate() < 2.0
+
+
+def test_record_wav_emits_partials_during_speech(voice_env, monkeypatch):
+    fake = FakeSD(_blocks([(0.0, 3), (0.03, 30), (0.0, 40)]))
+    monkeypatch.setattr(voice_audio, "open_sd", lambda: fake)
+    partials = []
+    voice_audio.record_wav(voice_env / "clip.wav", 4, 0.4,
+                           on_partial=lambda frames, started: partials.append(
+                               (len(frames), started)))
+    assert len(partials) >= 1
+    assert partials[0][0] >= 20
+    assert partials[0][1] > 0
+    assert fake.streams[0].closed
+
+
+def test_record_wav_partial_callback_error_is_ignored(voice_env, monkeypatch):
+    fake = FakeSD(_blocks([(0.0, 3), (0.03, 25), (0.0, 20)]))
+    monkeypatch.setattr(voice_audio, "open_sd", lambda: fake)
+
+    def broken(frames, started):
+        raise RuntimeError("partial failed")
+
+    path = voice_env / "clip.wav"
+    voice_audio.record_wav(path, 4, 0.4, on_partial=broken)
+    assert path.exists()
 
 
 def test_record_wav_no_speech_raises_and_releases_mic(voice_env, monkeypatch):
@@ -437,7 +475,7 @@ def test_daemon_transcribe_job_queues_and_deletes_wav(voice_env, monkeypatch):
         seen.update(path=path, model=model, language=language)
         return "нарисуй цветок"
 
-    monkeypatch.setattr(voice_engine, "transcribe", fake_transcribe)
+    monkeypatch.setattr(voice_engine, "transcribe_fast", fake_transcribe)
     path = voice_env / "utterance.wav"
     path.write_bytes(b"RIFF")
     assert voice_daemon._TRANSCRIBE_SLOTS.acquire(blocking=False)
@@ -452,7 +490,7 @@ def test_daemon_transcribe_job_queues_capture_muted_after_speech(voice_env, monk
     monkeypatch.setattr(voice_daemon, "gate_reason", lambda: None)
     monkeypatch.setattr(voice_engine, "resolve_model", lambda: "gigaam_v3")
     monkeypatch.setattr(voice_engine, "resolve_language", lambda: "ru")
-    monkeypatch.setattr(voice_engine, "transcribe", lambda *a, **k: "сказал до выключения")
+    monkeypatch.setattr(voice_engine, "transcribe_fast", lambda *a, **k: "сказал до выключения")
     control_state.MIC_STATE.set_muted(True)
     path = voice_env / "utterance.wav"
     path.write_bytes(b"RIFF")
@@ -466,7 +504,7 @@ def test_daemon_transcribe_job_discards_on_pause(voice_env, monkeypatch):
     monkeypatch.setattr(voice_daemon, "gate_reason", lambda: "paused by the user")
     monkeypatch.setattr(voice_engine, "resolve_model", lambda: "gigaam_v3")
     monkeypatch.setattr(voice_engine, "resolve_language", lambda: "ru")
-    monkeypatch.setattr(voice_engine, "transcribe", lambda *a, **k: pytest.fail("must not transcribe"))
+    monkeypatch.setattr(voice_engine, "transcribe_fast", lambda *a, **k: pytest.fail("must not transcribe"))
     path = voice_env / "utterance.wav"
     path.write_bytes(b"RIFF")
     assert voice_daemon._TRANSCRIBE_SLOTS.acquire(blocking=False)
@@ -490,7 +528,7 @@ def test_daemon_barge_in_interrupts_after_two_seconds_and_queues(voice_env, monk
     monkeypatch.setattr(voice_daemon, "gate_reason", lambda: None)
     monkeypatch.setattr(voice_engine, "resolve_model", lambda: "gigaam_v3")
     monkeypatch.setattr(voice_engine, "resolve_language", lambda: "ru")
-    monkeypatch.setattr(voice_engine, "transcribe", lambda *a, **k: "подожди, я не договорил")
+    monkeypatch.setattr(voice_engine, "transcribe_fast", lambda *a, **k: "подожди, я не договорил")
     monkeypatch.setattr(voice_tts, "audio_lock_busy", lambda: True)
     monkeypatch.setattr(voice_daemon.threading, "Thread", InlineThread)
     voice_daemon.barge_in_monitor()
@@ -524,6 +562,7 @@ def test_daemon_barge_in_short_speech_flushed_on_mute(voice_env, monkeypatch):
 
     fake = MuteAtSD(_blocks([(0.0, 3), (0.03, 12), (0.0, 30),
                              (0.03, 12), (0.0, 40)]))
+    monkeypatch.setattr(voice_audio, "DEFAULT_SILENCE_SECONDS", 0.8)
     monkeypatch.setattr(voice_audio, "open_sd", lambda: fake)
     monkeypatch.setattr(voice_daemon, "control_reason",
                         lambda: "microphone muted by the user"
@@ -531,7 +570,7 @@ def test_daemon_barge_in_short_speech_flushed_on_mute(voice_env, monkeypatch):
     monkeypatch.setattr(voice_daemon, "gate_reason", lambda: None)
     monkeypatch.setattr(voice_engine, "resolve_model", lambda: "gigaam_v3")
     monkeypatch.setattr(voice_engine, "resolve_language", lambda: "ru")
-    monkeypatch.setattr(voice_engine, "transcribe", lambda *a, **k: "короткая фраза")
+    monkeypatch.setattr(voice_engine, "transcribe_fast", lambda *a, **k: "короткая фраза")
     monkeypatch.setattr(voice_tts, "audio_lock_busy", lambda: True)
     monkeypatch.setattr(voice_daemon.threading, "Thread", InlineThread)
     voice_daemon.barge_in_monitor()
@@ -546,7 +585,7 @@ def test_daemon_barge_in_ignores_short_sounds(voice_env, monkeypatch):
     monkeypatch.setattr(voice_audio, "open_sd", lambda: fake)
     monkeypatch.setattr(voice_daemon, "control_reason", lambda: None)
     monkeypatch.setattr(voice_tts, "audio_lock_busy", lambda: fake.reads < 25)
-    monkeypatch.setattr(voice_engine, "transcribe", lambda *a, **k: pytest.fail("must not transcribe"))
+    monkeypatch.setattr(voice_engine, "transcribe_fast", lambda *a, **k: pytest.fail("must not transcribe"))
     voice_daemon.barge_in_monitor()
     assert not paths.SPEECH_INTERRUPT_PATH.exists()
     assert voice.inbox() == []
@@ -567,6 +606,142 @@ def test_transcribe_builds_hex_command(monkeypatch):
         r"C:\hex\hex.com", "transcribe", "clip.wav", "--model", "gigaam_v3",
         "--language", "ru"]
     assert captured["timeout"] == voice_engine.TRANSCRIBE_TIMEOUT_SECONDS
+
+
+def test_transcribe_local_api_posts_wav_with_bearer(monkeypatch):
+    monkeypatch.setattr(voice_engine, "local_api_info",
+                        lambda: {"port": 61996, "token": "secret-token"})
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return json.dumps({"transcript": "  Привет  "}).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured.update(url=request.full_url, data=request.data, timeout=timeout,
+                        headers=dict(request.header_items()), method=request.method)
+        return FakeResponse()
+
+    monkeypatch.setattr(voice_engine.urllib.request, "urlopen", fake_urlopen)
+    out = voice_engine.transcribe_local_api(b"RIFF", "gigaam_v3", "ru")
+    assert out == "Привет"
+    assert captured["url"].endswith("/transcriptions?model=gigaam_v3&language=ru")
+    assert captured["headers"]["Authorization"] == "Bearer secret-token"
+    assert captured["headers"]["Content-type"] == "audio/wav"
+    assert captured["data"] == b"RIFF" and captured["method"] == "POST"
+
+
+def test_transcribe_local_api_errors(monkeypatch):
+    monkeypatch.setattr(voice_engine, "local_api_info", lambda: None)
+    with pytest.raises(voice_errors.VoiceError, match="local API is not available"):
+        voice_engine.transcribe_local_api(b"RIFF", "gigaam_v3", "ru")
+    monkeypatch.setattr(voice_engine, "local_api_info",
+                        lambda: {"port": 1, "token": "t"})
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self.payload
+
+    monkeypatch.setattr(voice_engine.urllib.request, "urlopen",
+                        lambda *a, **k: FakeResponse(b'{"transcript": ""}'))
+    with pytest.raises(voice_errors.NoSpeech):
+        voice_engine.transcribe_local_api(b"RIFF", "gigaam_v3", "ru")
+    monkeypatch.setattr(voice_engine.urllib.request, "urlopen",
+                        lambda *a, **k: FakeResponse(b"not json"))
+    with pytest.raises(voice_errors.VoiceError, match="invalid JSON"):
+        voice_engine.transcribe_local_api(b"RIFF", "gigaam_v3", "ru")
+
+
+def test_transcribe_fast_falls_back_to_cli(voice_env, monkeypatch):
+    path = voice_env / "clip.wav"
+    path.write_bytes(b"RIFF")
+    monkeypatch.setattr(voice_engine, "transcribe_local_api",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            voice_errors.VoiceError("api down")))
+    monkeypatch.setattr(voice_engine, "transcribe",
+                        lambda wav, model, language, stop_check=None: "из CLI")
+    assert voice_engine.transcribe_fast(str(path), "gigaam_v3", "ru") == "из CLI"
+    monkeypatch.setattr(voice_engine, "transcribe_local_api",
+                        lambda *a, **k: (_ for _ in ()).throw(voice_errors.NoSpeech()))
+    with pytest.raises(voice_errors.NoSpeech):
+        voice_engine.transcribe_fast(str(path), "gigaam_v3", "ru")
+
+
+def test_transcribe_partial_is_best_effort(voice_env, monkeypatch):
+    path = voice_env / "clip.wav"
+    path.write_bytes(b"RIFF")
+    monkeypatch.setattr(voice_engine, "transcribe_local_api", lambda *a, **k: "поток")
+    assert voice_engine.transcribe_partial(str(path), "gigaam_v3", "ru") == "поток"
+    monkeypatch.setattr(voice_engine, "transcribe_local_api",
+                        lambda *a, **k: (_ for _ in ()).throw(voice_errors.NoSpeech()))
+    assert voice_engine.transcribe_partial(str(path), "gigaam_v3", "ru") == ""
+    monkeypatch.setattr(voice_engine, "transcribe_local_api",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("down")))
+    monkeypatch.setattr(voice_engine, "transcribe",
+                        lambda *a, **k: (_ for _ in ()).throw(voice_errors.VoiceError("x")))
+    assert voice_engine.transcribe_partial(str(path), "gigaam_v3", "ru") == ""
+
+
+def test_live_partial_store_roundtrip_and_staleness(voice_env):
+    assert voice_store.read_live() is None
+    voice_store.write_live("  я ещё говорю  ", started_at=time.time() - 1)
+    live = voice_store.read_live()
+    assert live["text"] == "я ещё говорю" and live["started_at"] > 0
+    data = json.loads(paths.VOICE_LIVE_PATH.read_text(encoding="utf-8"))
+    data["updated_at"] = time.time() - voice_store.LIVE_STALE_SECONDS - 1
+    paths.VOICE_LIVE_PATH.write_text(json.dumps(data), encoding="utf-8")
+    assert voice_store.read_live() is None
+    voice_store.write_live("свежо")
+    voice_store.clear_live()
+    assert voice_store.read_live() is None
+
+
+def test_daemon_live_partial_job_publishes_when_current(voice_env, monkeypatch):
+    class InlineThread:
+        def __init__(self, target, args=(), kwargs=None, **kwargs_extra):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    monkeypatch.setattr(voice_daemon.threading, "Thread", InlineThread)
+    monkeypatch.setattr(voice_daemon, "gate_reason", lambda: None)
+    monkeypatch.setattr(voice_engine, "resolve_model", lambda: "gigaam_v3")
+    monkeypatch.setattr(voice_engine, "resolve_language", lambda: "ru")
+    seen = {}
+
+    def fake_partial(path, model, language):
+        seen.update(path=path, model=model, language=language)
+        return "я ещё говорю"
+
+    monkeypatch.setattr(voice_engine, "transcribe_partial", fake_partial)
+    frames = [np.full(voice_audio.BLOCK_FRAMES, 0.03, dtype=np.float32)] * 10
+    generation = voice_daemon.next_live_generation()
+    voice_daemon.queue_partial_snapshot(frames, time.time() - 0.5, generation)
+    live = voice_store.read_live()
+    assert live["text"] == "я ещё говорю"
+    assert voice_store.read_activity()["text"] == "я ещё говорю"
+    assert not seen["path"] or not Path(seen["path"]).exists()
+    voice_daemon.invalidate_live()
+    assert voice_store.read_live() is None
+    voice_daemon.queue_partial_snapshot(frames, time.time(), generation)
+    assert voice_store.read_live() is None
 
 
 def test_transcribe_errors(monkeypatch):
@@ -642,6 +817,12 @@ def test_voice_hud_line_modes_and_staleness():
     now = time.time()
     assert overlay_render._voice_hud_line(None, now, False) == ""
     assert overlay_render._voice_hud_line({"mode": "ambient", "updated_at": now}, now, False) == "Слушаю…"
+    assert overlay_render._voice_hud_line(
+        {"mode": "ambient", "text": "привет", "updated_at": now}, now, False) == "Слушаю: привет"
+    long_text = "а" * 80
+    line = overlay_render._voice_hud_line(
+        {"mode": "ambient", "text": long_text, "updated_at": now}, now, False)
+    assert line.startswith("Слушаю: …") and len(line) <= len("Слушаю: ") + 48
     assert overlay_render._voice_hud_line({"mode": "listening", "updated_at": now}, now, False) == "Слушаю ответ…"
     assert overlay_render._voice_hud_line({"mode": "transcribing", "updated_at": now}, now, False) == "Распознаю речь…"
     assert overlay_render._voice_hud_line({"mode": "speaking", "text": "Привет",
@@ -686,6 +867,7 @@ def server_env(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_hud_visible", lambda: True)
     monkeypatch.setattr(server.win32api, "GetCursorPos", lambda: (500, 500))
     monkeypatch.setattr(paths, "VOICE_STATE_PATH", tmp_path / "voice.json")
+    monkeypatch.setattr(paths, "VOICE_LIVE_PATH", tmp_path / "voice-live.json")
     monkeypatch.setattr(paths, "VOICE_INBOX_PATH", tmp_path / "voice-inbox.json")
     monkeypatch.setattr(paths, "DAEMON_STATUS_PATH", tmp_path / "voice-daemon.json")
     monkeypatch.setattr(paths, "VOICE_TMP_DIR", tmp_path / "voice-tmp")
@@ -743,6 +925,7 @@ def test_server_voice_tools_success_paths(server_env, monkeypatch):
 
     def fake_speak(text, voice=None, rate=0, stop_check=None):
         calls["say"] = (text, voice, rate)
+        calls["spoke_at"] = time.time()
         assert stop_check() is None
 
     def fake_listen_message(timeout_seconds=20.0, stop_check=None, min_created_at=None):
@@ -762,6 +945,8 @@ def test_server_voice_tools_success_paths(server_env, monkeypatch):
     out = server.voice_ask("Нарисовать цветок?")
     assert out.startswith("USER_SAID: да, нарисуй\nTIMING: age_seconds=")
     assert listen_calls[1][0] == 20.0 and listen_calls[1][1] is not None
+    # Speech captured while TTS was still playing counts as a fresh reply.
+    assert listen_calls[1][1] <= calls["spoke_at"]
 
 
 def test_server_voice_listen_fresh_only_vs_include_queued(server_env, monkeypatch):
@@ -817,7 +1002,13 @@ def test_server_voice_inbox_tool(server_env, monkeypatch):
     assert data["messages"][0]["said_at"] != "unknown"
     assert data["messages"][1]["said_at"] != "unknown"
     assert data["microphone_muted"] is False
+    assert data["live"] is None
     assert captured == {"timeout_seconds": 0.0, "consume": False}
+    voice_store.write_live("я ещё говорю")
+    data = json.loads(server.voice_inbox())
+    assert data["live"]["text"] == "я ещё говорю"
+    assert data["live"]["age_seconds"] >= 0.0
+    assert data["live"]["said_at"] != "unknown"
     control_state.MIC_STATE.set_muted(True)
     assert json.loads(server.voice_inbox())["microphone_muted"] is True
 
@@ -1008,14 +1199,16 @@ def test_close_runtime_files_clears_voice_marker(tmp_path, monkeypatch):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     for name in ("hud.json", "activity.json", "voice.json", "unrelated.txt",
-                 "voice-mute.json"):
+                 "voice-mute.json", "voice-live.json"):
         (state_dir / name).write_text("{}", encoding="utf-8")
     monkeypatch.setattr(paths, "HUD_PATH", state_dir / "hud.json")
     monkeypatch.setattr(paths, "ACTIVITY_PATH", state_dir / "activity.json")
     monkeypatch.setattr(paths, "VOICE_STATE_PATH", state_dir / "voice.json")
+    monkeypatch.setattr(paths, "VOICE_LIVE_PATH", state_dir / "voice-live.json")
     control_state.clear_runtime_files()
     assert not (state_dir / "hud.json").exists()
     assert not (state_dir / "activity.json").exists()
     assert not (state_dir / "voice.json").exists()
+    assert not (state_dir / "voice-live.json").exists()
     assert (state_dir / "unrelated.txt").exists()
     assert (state_dir / "voice-mute.json").exists()

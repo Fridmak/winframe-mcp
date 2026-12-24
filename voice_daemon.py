@@ -24,11 +24,15 @@ DAEMON_HIDDEN_EXIT_SECONDS = 180.0
 BARGE_IN_SPEECH_SECONDS = 2.0
 TENTATIVE_KEEP_SECONDS = 10.0
 MAX_TENTATIVE_CAPTURES = 6
+LIVE_PARTIAL_MIN_SECONDS = 0.4
 
 DAEMON_MUTEX_NAME = "Local\\WinFrameVoiceDaemon"
 DAEMON_LAUNCH_MUTEX_NAME = "Local\\WinFrameVoiceDaemonLaunch"
 
 _TRANSCRIBE_SLOTS = threading.Semaphore(MAX_DAEMON_TRANSCRIBERS)
+_PARTIAL_LOCK = threading.Lock()
+_LIVE_LOCK = threading.Lock()
+_LIVE_GENERATION = 0
 _LAST_AMBIENT_HEARTBEAT = 0.0
 TENTATIVE_CAPTURES: list[dict] = []
 
@@ -198,6 +202,83 @@ def clear_ambient_state() -> None:
         voice_store.clear_activity()
 
 
+def next_live_generation() -> int:
+    """Start a new live-partial generation, invalidating older partial jobs."""
+    global _LIVE_GENERATION
+    with _LIVE_LOCK:
+        _LIVE_GENERATION += 1
+        return _LIVE_GENERATION
+
+
+def live_generation_current(generation: int) -> bool:
+    """Return whether generation still matches the active live capture."""
+    with _LIVE_LOCK:
+        return generation == _LIVE_GENERATION
+
+
+def invalidate_live() -> None:
+    """Invalidate outstanding partial jobs and clear the live transcript marker."""
+    next_live_generation()
+    voice_store.clear_live()
+
+
+def _partial_transcribe_job(wav_path: Path, speech_started_at: float,
+                            generation: int) -> None:
+    """Transcribe one live snapshot and publish partial text when still current."""
+    try:
+        if (not live_generation_current(generation)
+                or control_state.MIC_STATE.is_muted() or gate_reason()):
+            return
+        model = voice_engine.resolve_model()
+        language = voice_engine.resolve_language()
+        text = voice_engine.transcribe_partial(str(wav_path), model, language)
+        if (not text.strip() or not live_generation_current(generation)
+                or control_state.MIC_STATE.is_muted() or gate_reason()
+                or voice_tts.audio_lock_busy()):
+            return
+        voice_store.write_live(text, speech_started_at)
+        state = voice_store.read_activity()
+        if state is None or state.get("mode") == "ambient":
+            voice_store.write_activity("ambient", text)
+    except Exception:
+        pass
+    finally:
+        try:
+            wav_path.unlink()
+        except OSError:
+            pass
+        _PARTIAL_LOCK.release()
+
+
+def queue_partial_snapshot(frames: list, speech_started_at: float,
+                           generation: int) -> None:
+    """Write a live capture snapshot and transcribe it in one background slot."""
+    block_seconds = voice_audio.BLOCK_FRAMES / voice_audio.SAMPLE_RATE
+    if not frames or len(frames) * block_seconds < LIVE_PARTIAL_MIN_SECONDS:
+        return
+    if not _PARTIAL_LOCK.acquire(blocking=False):
+        return
+    wav_path: Path | None = None
+    try:
+        paths.VOICE_TMP_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix="partial-", suffix=".wav", dir=str(paths.VOICE_TMP_DIR))
+        os.close(fd)
+        wav_path = Path(tmp_name)
+        voice_audio.write_wav(wav_path, frames, voice_audio.SAMPLE_RATE)
+        threading.Thread(
+            target=_partial_transcribe_job,
+            args=(wav_path, speech_started_at, generation),
+            name="voice-partial", daemon=True).start()
+    except Exception:
+        if wav_path is not None:
+            try:
+                wav_path.unlink()
+            except OSError:
+                pass
+        _PARTIAL_LOCK.release()
+
+
 def transcribe_job(wav_path: Path, started_at: float) -> None:
     """Transcribe one captured utterance and append it to the inbox if still allowed.
 
@@ -209,8 +290,8 @@ def transcribe_job(wav_path: Path, started_at: float) -> None:
             return
         model = voice_engine.resolve_model()
         language = voice_engine.resolve_language()
-        text = voice_engine.transcribe(str(wav_path), model, language,
-                                       stop_check=gate_reason)
+        text = voice_engine.transcribe_fast(str(wav_path), model, language,
+                                            stop_check=gate_reason)
         if not text.strip() or gate_reason():
             return
         voice_store.inbox_add(text, time.time() - started_at)
@@ -306,6 +387,7 @@ def barge_in_monitor() -> None:
     except Exception:
         return
     block_seconds = voice_audio.BLOCK_FRAMES / voice_audio.SAMPLE_RATE
+    silence_seconds = voice_audio.endpoint_silence_seconds()
     threshold = 0.012
     noise_floor = 0.004
     speech_run = 0
@@ -367,10 +449,10 @@ def barge_in_monitor() -> None:
                         interrupt_sent = True
                         control_state.request_speech_interrupt("barge_in")
                     if (interrupt_sent
-                            and silence_frames * block_seconds >= voice_audio.DEFAULT_SILENCE_SECONDS):
+                            and silence_frames * block_seconds >= silence_seconds):
                         break
                     if (not interrupt_sent
-                            and silence_frames * block_seconds >= voice_audio.DEFAULT_SILENCE_SECONDS):
+                            and silence_frames * block_seconds >= silence_seconds):
                         # Too short to interrupt TTS; remember it briefly in case
                         # the user finishes and presses microphone mute.
                         store_tentative_capture(captured, started_at)
@@ -398,6 +480,7 @@ def _run_daemon_loop() -> int:
             now = time.monotonic()
             reason = control_reason()
             if reason:
+                invalidate_live()
                 prune_tentative_captures()
                 if reason == "microphone muted by the user":
                     flush_tentative_captures()
@@ -433,12 +516,20 @@ def _run_daemon_loop() -> int:
                 continue
             wav_path = Path(tmp_name)
             started_at = time.time()
+            generation = next_live_generation()
+            voice_store.clear_live()
+
+            def on_partial(frames, speech_started_at, _generation=generation):
+                queue_partial_snapshot(frames, speech_started_at, _generation)
+
             try:
                 voice_audio.record_wav(
-                    wav_path, 3600.0, voice_audio.DEFAULT_SILENCE_SECONDS,
-                    stop_check=capture_stop_reason, flush_on_mute=True)
+                    wav_path, 3600.0, voice_audio.endpoint_silence_seconds(),
+                    stop_check=capture_stop_reason, flush_on_mute=True,
+                    on_partial=on_partial)
             except (voice_errors.MicMuted, voice_errors.VoiceAborted,
                     voice_errors.NoSpeech, voice_errors.VoiceError):
+                invalidate_live()
                 clear_ambient_state()
                 try:
                     wav_path.unlink()
@@ -448,6 +539,7 @@ def _run_daemon_loop() -> int:
                     time.sleep(0.08)
                 continue
             except Exception:
+                invalidate_live()
                 clear_ambient_state()
                 try:
                     wav_path.unlink()
@@ -455,6 +547,7 @@ def _run_daemon_loop() -> int:
                     pass
                 time.sleep(0.3)
                 continue
+            invalidate_live()
             clear_ambient_state()
             if not _TRANSCRIBE_SLOTS.acquire(blocking=False):
                 try:

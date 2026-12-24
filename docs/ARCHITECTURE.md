@@ -46,19 +46,27 @@
 - Voice/audio modules:
   - `voice_errors.py` — `VoiceError`, `VoiceAborted`, `VoiceInterrupted`,
     `NoSpeech`, `MicMuted`.
-  - `voice_store.py` — activity marker (`voice.json`), inbox queue persistence
-    under `Local\WinFrameVoiceInbox`, daemon status file, temp-WAV cleanup.
+  - `voice_store.py` — activity marker (`voice.json`), live partial marker
+    (`voice-live.json`), inbox queue persistence under
+    `Local\WinFrameVoiceInbox`, daemon status file, temp-WAV cleanup.
   - `voice_audio.py` — `sounddevice` capture, VAD utterance recording with
-    `flush_on_mute`, WAV encoding.
+    `flush_on_mute`, periodic `on_partial` snapshots for live text, WAV
+    encoding. Trailing silence defaults to 1.6 s (`DEFAULT_SILENCE_SECONDS`,
+    overridable via `WINFRAME_VOICE_SILENCE_SECONDS`, 0.4..5 s) so natural
+    pauses do not split an utterance.
   - `voice_engine.py` — Hex model/language resolution from env/Hex settings,
-    Hex CLI discovery and `transcribe` via `winproc.run_monitored`.
+    Hex CLI discovery, fast local API transcription (`POST /transcriptions`
+    with the owner-only discovery token), best-effort partial transcription,
+    and `transcribe` via `winproc.run_monitored` as CLI fallback.
   - `voice_tts.py` — SAPI helper process (`--tts-worker`), voice listing,
     `speak` orchestration, audio mutex, rate override/default and manual/barge-in
     interrupt handling.
   - `voice_daemon.py` — singleton background listener (`--daemon`, mutex
     `Local\WinFrameVoiceDaemon`): ambient capture, HUD heartbeat, barge-in
-    monitor, tentative short captures, async transcription jobs into the inbox,
-    stale-version replacement via `voice-daemon.json`.
+    monitor, one-slot live partial transcription (~1 s snapshots, generation-
+    guarded so stale jobs cannot overwrite newer speech), tentative short
+    captures, async final transcription jobs into the inbox, stale-version
+    replacement via `voice-daemon.json`.
   - `voice.py` — thin facade and CLI dispatcher: `inbox`/`listen_message`/
     `status`/`cleanup_startup`, CLI modes `--tts-worker`, `--tts-voices`,
     `--daemon`.
@@ -90,6 +98,10 @@
 - `voice-rate.json` — persistent SAPI speech rate
   (`{rate, changed_at}`, -10..10, missing/corrupt = 0); adjusted by the HUD
   «Медленнее»/«Быстрее» buttons; shown on the HUD and in `voice_status.tts_rate`.
+- `voice-live.json` — transient in-progress partial transcript
+  (`{text, started_at, updated_at, pid}`) refreshed by the daemon while the
+  user speaks; considered stale after 5 s. Returned non-consumptively as
+  `voice_inbox.live` and shown on the HUD as `Слушаю: …`.
 - `voice-inbox.json` — shared queue of up to 20 background transcripts
   (`{id, text, created_at, duration}`), oldest first; serialized by
   `Local\WinFrameVoiceInbox` and consumed by `voice_inbox`/`voice_listen`.
@@ -141,10 +153,15 @@ workspace's active recording untouched.
    `Ctrl+Alt+S`) stops playback; the interrupting utterance is queued.
    Transcribed utterances queue in `voice-inbox.json` (newest 20, each with
    `created_at`; `voice_inbox` reports `age_seconds`/`said_at` and
-   `USER_SAID` includes `TIMING: age_seconds=..., said_at=...`). `voice_listen`
-   defaults to speech captured after the call, so stale queue entries are not
-   returned as fresh replies; `voice_ask` waits only for speech after its
-   question. MCP is pull-based, so speech is handled when the agent calls
+   `USER_SAID` includes `TIMING: age_seconds=..., said_at=...`). The endpoint
+   waits 1.6 s of trailing silence by default so natural pauses stay inside one
+   utterance; while speech is active the daemon refreshes a one-slot best-effort
+   partial transcript (`voice-live.json`, HUD `Слушаю: …`, `voice_inbox.live`).
+   Final transcription prefers the running Hex local API with CLI fallback.
+   `voice_listen` defaults to speech captured after the call, so stale queue
+   entries are not returned as fresh replies; `voice_ask` waits only for speech
+   captured after its question started (including speech during TTS). MCP is
+   pull-based, so speech is handled when the agent calls
    `voice_inbox`/`voice_listen` (MCP cannot interrupt the model mid-turn for
    text generation, only stop its TTS). No audio or transcript leaves the PC.
 8. Microphone mute (`Ctrl+Alt+M` / HUD button) is independent of pause/close:
@@ -166,12 +183,15 @@ workspace's active recording untouched.
 
 ## Latency budget (voice)
 
-Typical time from end of user speech to a profile in the agent inbox:
-`DEFAULT_SILENCE_SECONDS` (0.8 s trailing silence) + Hex local inference
-(~0.55-0.7 s measured with the running Hex app) + 0.05 s inbox polling
-(+0.25 s cooldown before `voice_ask` listens). The CLI wrapper `hex transcribe`
-measured 0.67-0.87 s versus 0.54-0.62 s through the running Hex local API; it is
-kept for compatibility. Longer perceived delays (age_seconds in the tens of
-seconds) came from the agent not polling `voice_inbox` while busy, not from
-audio capture: MCP is pull-based and cannot interrupt model text generation,
-though it can stop TTS via barge-in.
+Typical time from end of user speech to a finished utterance in the inbox:
+`endpoint_silence_seconds()` (default 1.6 s trailing silence; natural pauses
+shorter than that do not split speech, override with
+`WINFRAME_VOICE_SILENCE_SECONDS`) + Hex local transcription (~0.5-0.8 s
+measured through the running Hex app's local API, with `hex transcribe` CLI
+fallback ~0.67-0.87 s) + 0.05 s inbox polling (+0.25 s cooldown before
+`voice_ask` listens). While the user is still speaking, live partials refresh
+roughly once per second (`PARTIAL_INTERVAL_SECONDS`) in a single background
+slot, so no extra model work piles up if inference is slower. Longer perceived
+delays (age_seconds in the tens of seconds) came from the agent not polling
+`voice_inbox` while busy, not from audio capture: MCP is pull-based and cannot
+interrupt model text generation, though it can stop TTS via barge-in.

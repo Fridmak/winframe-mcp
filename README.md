@@ -38,16 +38,21 @@ Two local MCP servers:
   visible or control is paused**.
 - **Voice tools** in `winframe`: while control is active, the HUD is visible
   and microphone input is enabled, a singleton background listener records
-  utterances with trailing-silence detection, transcribes them through the
-  installed Hex app (`hex transcribe`) and queues them in `voice-inbox.json`
-  (newest 20), even while the agent is busy. `voice_inbox` returns queued
-  transcripts with `age_seconds` and `said_at`; `voice_listen` waits for and
-  consumes NEW speech captured after the call (older queued items stay for
-  `voice_inbox`; `include_queued=True` returns the oldest queued item);
-  `voice_ask` speaks a question then waits for a fresh reply; every
-  `USER_SAID` result includes `TIMING: age_seconds=..., said_at=...` so stale
-  queued speech is not mistaken for a fresh answer; `voice_say` speaks through
-  Windows SAPI; `voice_status` reports
+  utterances with trailing-silence detection (pauses up to 1.6 s stay inside
+  one utterance; override with `WINFRAME_VOICE_SILENCE_SECONDS`, 0.4..5 s),
+  transcribes them through the installed Hex app (local API with
+  `hex transcribe` CLI fallback) and queues them in `voice-inbox.json`
+  (newest 20), even while the agent is busy. While the user is still speaking,
+  a best-effort live partial transcript is refreshed about once per second:
+  the HUD shows `Слушаю: …`, and `voice_inbox` returns it in the non-consuming
+  `live` field. `voice_inbox` returns queued transcripts with `age_seconds` and
+  `said_at`; `voice_listen` waits for and consumes NEW speech captured after
+  the call (older queued items stay for `voice_inbox`; `include_queued=True`
+  returns the oldest queued item); `voice_ask` speaks a question then waits for
+  a fresh reply (speech captured while the question is still playing counts);
+  every `USER_SAID` result includes `TIMING: age_seconds=..., said_at=...` so
+  stale queued speech is not mistaken for a fresh answer; `voice_say` speaks
+  through Windows SAPI; `voice_status` reports
   Hex/model/microphone/daemon/inbox/rate readiness (read-only, works while paused).
   HUD «Медленнее»/«Быстрее» buttons adjust the persisted speech rate (-10..10,
   default 0 = normal), shown on the HUD and in `voice_status.tts_rate`;
@@ -119,7 +124,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (147 tests).
+4. runs the test suite (156 tests).
 
 ## Requirements
 
@@ -131,10 +136,12 @@ It performs:
   with a local speech model. `install.ps1` does not install Hex or download
   models. `voice_say` needs only built-in Windows SAPI voices; the background
   listener, `voice_inbox`, `voice_listen` and `voice_ask` need a working
-  `hex transcribe`. By default the model and
+  `hex transcribe` (the running Hex app's local API is used first for speed;
+  the CLI is the fallback). By default the model and
   language come from Hex's settings (`gigaam_v3` / `ru` when absent); override
   with `WINFRAME_VOICE_MODEL` / `WINFRAME_VOICE_LANGUAGE`, or point
-  `WINFRAME_HEX` at `hex.com`.
+  `WINFRAME_HEX` at `hex.com`. `WINFRAME_VOICE_SILENCE_SECONDS` tunes how long
+  a pause may last before the utterance ends (default 1.6).
 
 ## Updating / maintaining patches
 
@@ -145,8 +152,9 @@ them, so rerun the patch script after upgrading (version is pinned to 0.9.1).
 
 State files live in `%LOCALAPPDATA%\winframe`:
 `control-state.json`, `hud.json`, `activity.json`, `hud-pos.json`, transient
-`voice.json` and `voice-tmp/` (temporary WAVs are deleted after each call and
-stale recordings older than 1 h are cleaned at server startup), persistent
+`voice.json`, `voice-live.json` (in-progress partial transcript) and
+`voice-tmp/` (temporary WAVs are deleted after each call and stale recordings
+older than 1 h are cleaned at server startup), persistent
 `voice-mute.json` (user microphone mute), `voice-rate.json` (persisted SAPI
 speech rate), `voice-inbox.json` (shared queue of
 up to 20 background transcripts), transient `voice-interrupt.json` (stop
@@ -172,9 +180,10 @@ automatically.
   during `voice_say` the listener switches to barge-in monitoring, so speaker
   echo can stop speech early on loud speakers. Voice tools require active
   control with a visible HUD. While the microphone is enabled, the background
-  listener runs continuously (no wake word) and queues speech, but MCP cannot
-  interrupt the model mid-turn: queued speech is handled when the agent calls
-  `voice_inbox` between steps or at the end of its turn. Microphone mute
+  listener runs continuously (no wake word) and queues speech, with partial
+  text visible while the user is still speaking, but MCP cannot interrupt the
+  model mid-turn: queued speech is handled when the agent calls `voice_inbox`
+  between steps or at the end of its turn. Microphone mute
   (`Ctrl+Alt+M` / HUD button) persists until toggled and does not pause desktop
   control or `voice_say`.
 

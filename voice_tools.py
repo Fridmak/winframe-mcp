@@ -10,6 +10,7 @@ from typing import Callable
 import control_state
 import voice
 import voice_errors
+import voice_store
 import voice_tts
 
 
@@ -84,6 +85,17 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         audit("VOICE_SAY", chars=len(normalized), rate=effective_rate)
         return f"SPOKEN: {normalized[:160]}"
 
+    def live_payload() -> dict | None:
+        live = voice_store.read_live()
+        if not live:
+            return None
+        age, said_at = _voice_timing(live.get("updated_at"))
+        return {
+            "text": live.get("text", ""),
+            "age_seconds": round(age, 1),
+            "said_at": said_at,
+        }
+
     def listen_impl(timeout_seconds: float = 20.0,
                     min_created_at: float | None = None,
                     action: str = "listen") -> str:
@@ -124,8 +136,10 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         include_queued=True instead returns the oldest queued message immediately
         when one exists. While control is active, the HUD is visible and the
         microphone is enabled, the background listener continuously transcribes
-        speech with the local Hex app and queues it; speech captured just before a
-        microphone mute is still delivered.
+        speech with the local Hex app and queues it; natural pauses up to about
+        1.6 s keep one utterance together, and in-progress text is available as
+        voice_inbox `live` while you or the tool is busy. Speech captured just
+        before a microphone mute is still delivered.
         Returns "USER_SAID: <transcript>\\nTIMING: age_seconds=..., said_at=...",
         "NO_SPEECH: ..." on timeout, "VOICE_ABORTED: ..." if paused/closed/HUD
         hidden, "MIC_MUTED: ..." when muted with nothing queued/captured, or
@@ -144,11 +158,14 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         default 0) optionally waits for at least one message. consume=True (default)
         removes returned messages from the shared inbox; consume=False peeks.
         Returns JSON {"messages": [{"text": ..., "age_seconds": ..., "said_at": ...}],
-        "microphone_muted": bool}; an empty list means nothing was said. age_seconds
-        tells how long ago the user spoke (large values are old queued speech, not an
-        immediate reply). Works with already queued messages even while the
-        microphone is muted. Returns "VOICE_ABORTED: ..." if paused/closed/HUD hidden
-        during a wait, or "error: ..."."""
+        "live": {"text": ..., "age_seconds": ..., "said_at": ...} or null,
+        "microphone_muted": bool}; an empty list means no finished utterance yet;
+        `live` is the fresh partial transcript while the user is still speaking
+        (non-blocking, does not consume anything). age_seconds tells how long ago
+        the user spoke (large values are old queued speech, not an immediate
+        reply). Works with already queued messages even while the microphone is
+        muted. Returns "VOICE_ABORTED: ..." if paused/closed/HUD hidden during a
+        wait, or "error: ..."."""
         def run() -> str:
             messages = voice.inbox(timeout_seconds=timeout_seconds, consume=consume,
                                    stop_check=ctx.stop_reason)
@@ -160,8 +177,10 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
                     "age_seconds": round(age, 1),
                     "said_at": said_at,
                 })
-            audit("VOICE_INBOX", count=len(queued), consume=bool(consume))
-            return json.dumps({"messages": queued,
+            live = live_payload()
+            audit("VOICE_INBOX", count=len(queued), consume=bool(consume),
+                  live=bool(live))
+            return json.dumps({"messages": queued, "live": live,
                                "microphone_muted": control_state.MIC_STATE.is_muted()},
                               ensure_ascii=False)
 
@@ -206,7 +225,7 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
             stop = ctx.stop_reason()
             if stop:
                 raise voice_errors.VoiceAborted(stop)
-            return listen_impl(timeout_seconds, min_created_at=time.time(),
+            return listen_impl(timeout_seconds, min_created_at=started_at,
                                action="ask")
 
         return voice_call("ask", run)

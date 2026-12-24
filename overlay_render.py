@@ -613,6 +613,9 @@ def _voice_hud_line(data, now: float, paused: bool) -> str:
     mode = str(data.get("mode") or "")
     text = str(data.get("text") or "").strip()
     if mode == "ambient":
+        if text:
+            shown = text if len(text) <= 48 else "…" + text[-47:]
+            return f"Слушаю: {shown}"
         return "Слушаю…"
     if mode == "listening":
         return "Слушаю ответ…"

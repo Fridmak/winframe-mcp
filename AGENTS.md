@@ -26,7 +26,10 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   Windows SAPI). A background listener queues speech while the microphone is
   enabled; call `voice_inbox` at the start of a voice turn, between long task
   steps, and before finishing, and handle queued messages before continuing.
-  Keep spoken turns short, ask one question per `voice_ask`, never speak
+  Natural pauses up to ~1.6 s stay inside one utterance
+  (`WINFRAME_VOICE_SILENCE_SECONDS` overrides it); while the user speaks,
+  `voice_inbox.live` carries the fresh partial transcript. Keep spoken turns
+  short, ask one question per `voice_ask`, never speak
   secrets, and stop on `VOICE_ABORTED`. Check `age_seconds`/`said_at` in
   `voice_inbox` and in every `USER_SAID` result: old queued speech is not a
   fresh answer, and `voice_listen` by default ignores older queued items (use
@@ -56,7 +59,8 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 
 - `pytest` must stay green; tests live in `tests/`. Voice tests use a fake
   audio stream and never open real microphones or speakers.
-- `voice_daemon.py` reuses installed Hex CLI for STT and `voice_tts.py` runs a
+- `voice_daemon.py` uses the running Hex local API for fast/partial
+  transcription with `hex transcribe` CLI fallback, and `voice_tts.py` runs a
   short-lived SAPI worker for TTS; `sounddevice` is pinned in
   `requirements.txt`. Modules access runtime paths through `paths` and shared
   state through `control_state` rather than importing each other's globals.

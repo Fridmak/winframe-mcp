@@ -12,6 +12,7 @@ import voice_errors
 import winproc
 
 STATE_STALE_SECONDS = 180.0
+LIVE_STALE_SECONDS = 5.0
 MAX_INBOX_MESSAGES = 20
 MAX_INBOX_TEXT = 8000
 INBOX_MUTEX_NAME = "Local\\WinFrameVoiceInbox"
@@ -54,6 +55,52 @@ def read_activity() -> dict | None:
     if age < -30 or age > STATE_STALE_SECONDS:
         return None
     return data
+
+
+def write_live(text: str, started_at: float | None = None) -> None:
+    """Publish fresh in-progress speech text for HUD and voice_inbox consumers."""
+    normalized = (text or "").strip()
+    if not normalized:
+        return
+    data = {
+        "text": normalized[:MAX_INBOX_TEXT],
+        "started_at": float(started_at or time.time()),
+        "updated_at": time.time(),
+        "pid": os.getpid(),
+    }
+    try:
+        atomic_io.write_json(paths.VOICE_LIVE_PATH, data)
+    except OSError:
+        pass
+
+
+def read_live() -> dict | None:
+    """Return the fresh in-progress transcript marker, or None when idle/stale."""
+    try:
+        data = json.loads(paths.VOICE_LIVE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return None
+    try:
+        age = time.time() - float(data.get("updated_at", 0))
+    except (TypeError, ValueError):
+        return None
+    if age < -30 or age > LIVE_STALE_SECONDS:
+        return None
+    data["text"] = text[:MAX_INBOX_TEXT]
+    return data
+
+
+def clear_live() -> None:
+    """Remove the in-progress transcript marker if present."""
+    try:
+        paths.VOICE_LIVE_PATH.unlink()
+    except OSError:
+        pass
 
 
 @contextmanager

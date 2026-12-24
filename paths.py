@@ -17,6 +17,7 @@ RATE_STATE_PATH = STATE_DIR / "voice-rate.json"
 SPEECH_INTERRUPT_PATH = STATE_DIR / "voice-interrupt.json"
 
 VOICE_STATE_PATH = STATE_DIR / "voice.json"
+VOICE_LIVE_PATH = STATE_DIR / "voice-live.json"
 VOICE_INBOX_PATH = STATE_DIR / "voice-inbox.json"
 DAEMON_STATUS_PATH = STATE_DIR / "voice-daemon.json"
 VOICE_TMP_DIR = STATE_DIR / "voice-tmp"

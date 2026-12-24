@@ -5,25 +5,54 @@ import json
 import os
 import re
 import shutil
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import voice_errors
 import winproc
 
 TRANSCRIBE_TIMEOUT_SECONDS = 60.0
+LOCAL_API_TIMEOUT_SECONDS = 4.0
+LOCAL_TRANSCRIBE_TIMEOUT_SECONDS = 20.0
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
 _LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$")
 
 
 def _hex_settings() -> dict:
-    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-    path = Path(appdata) / "hex" / "settings.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads((_hex_data_dir() / "settings.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _hex_data_dir() -> Path:
+    override = os.environ.get("HEX_APPLICATION_SUPPORT_DIR", "").strip()
+    if override:
+        return Path(override)
+    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    return Path(appdata) / "hex"
+
+
+def local_api_info() -> dict | None:
+    """Return Hex local API port/token discovery data, or None when unavailable."""
+    try:
+        data = json.loads((_hex_data_dir() / "local-api.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        port = int(data["port"])
+        token = str(data["token"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if port <= 0 or not token:
+        return None
+    return {"port": port, "token": token}
 
 
 def _validate_model(value: str | None) -> str:
@@ -99,6 +128,49 @@ def find_hex() -> str:
     )
 
 
+def transcribe_local_api(wav_bytes: bytes, model: str, language: str,
+                         timeout: float = LOCAL_TRANSCRIBE_TIMEOUT_SECONDS) -> str:
+    """Transcribe WAV bytes through the running Hex local API.
+
+    Raises VoiceError when Hex is not running or rejects the request and
+    NoSpeech when the transcript is empty. The bearer token is read from the
+    owner-only local-api.json and is never logged.
+    """
+    info = local_api_info()
+    if info is None:
+        raise voice_errors.VoiceError("Hex local API is not available")
+    query = urllib.parse.urlencode({"model": model, "language": language})
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{info['port']}/transcriptions?{query}",
+        data=wav_bytes,
+        headers={
+            "Authorization": f"Bearer {info['token']}",
+            "Content-Type": "audio/wav",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[-200:]
+        raise voice_errors.VoiceError(
+            f"Hex local API transcription failed (HTTP {exc.code}): {detail}"
+        ) from exc
+    except Exception as exc:
+        raise voice_errors.VoiceError(
+            f"Hex local API transcription failed: {type(exc).__name__}: {exc}"
+        ) from exc
+    try:
+        data = json.loads(payload)
+    except ValueError as exc:
+        raise voice_errors.VoiceError("Hex local API returned invalid JSON") from exc
+    text = str(data.get("transcript") or "").strip() if isinstance(data, dict) else ""
+    if not text:
+        raise voice_errors.NoSpeech()
+    return text
+
+
 def transcribe(wav_path: str, model: str, language: str, stop_check=None) -> str:
     """Transcribe a WAV file with the installed Hex CLI using the local model.
 
@@ -120,3 +192,43 @@ def transcribe(wav_path: str, model: str, language: str, stop_check=None) -> str
     if not text:
         raise voice_errors.NoSpeech()
     return text
+
+
+def transcribe_fast(wav_path: str, model: str, language: str, stop_check=None) -> str:
+    """Transcribe via the running Hex local API, falling back to the CLI.
+
+    Use for final utterances where low latency matters. Raises VoiceError,
+    VoiceAborted or NoSpeech with the same contract as transcribe.
+    """
+    reason = winproc.stop_reason(stop_check)
+    if reason:
+        raise voice_errors.VoiceAborted(reason)
+    try:
+        wav_bytes = Path(wav_path).read_bytes()
+        text = transcribe_local_api(wav_bytes, model, language)
+    except voice_errors.NoSpeech:
+        raise
+    except Exception:
+        return transcribe(wav_path, model, language, stop_check=stop_check)
+    reason = winproc.stop_reason(stop_check)
+    if reason:
+        raise voice_errors.VoiceAborted(reason)
+    return text
+
+
+def transcribe_partial(wav_path: str, model: str, language: str) -> str:
+    """Return a best-effort transcript of in-progress speech, or an empty string.
+
+    Prefers the local API and falls back to the CLI; failures and silence are
+    swallowed because partial text is advisory and must never disrupt capture.
+    """
+    try:
+        wav_bytes = Path(wav_path).read_bytes()
+        return transcribe_local_api(wav_bytes, model, language)
+    except voice_errors.NoSpeech:
+        return ""
+    except Exception:
+        try:
+            return transcribe(wav_path, model, language)
+        except Exception:
+            return ""

@@ -1,6 +1,9 @@
 """Microphone capture and WAV encoding for the background voice listener."""
 from __future__ import annotations
 
+import math
+import os
+import time
 import wave
 from collections import deque
 from pathlib import Path
@@ -11,7 +14,24 @@ import winproc
 
 SAMPLE_RATE = 16000
 BLOCK_FRAMES = 800  # 50 ms at 16 kHz
-DEFAULT_SILENCE_SECONDS = 0.8
+DEFAULT_SILENCE_SECONDS = 1.6
+SILENCE_ENV = "WINFRAME_VOICE_SILENCE_SECONDS"
+MIN_SILENCE_SECONDS = 0.4
+MAX_SILENCE_SECONDS = 5.0
+PARTIAL_INTERVAL_SECONDS = 1.0
+
+
+def endpoint_silence_seconds() -> float:
+    """Return trailing-silence seconds for natural pauses, honoring SILENCE_ENV."""
+    raw = os.environ.get(SILENCE_ENV, "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = float("nan")
+        if math.isfinite(value):
+            return max(MIN_SILENCE_SECONDS, min(MAX_SILENCE_SECONDS, value))
+    return DEFAULT_SILENCE_SECONDS
 
 
 def open_sd():
@@ -40,7 +60,8 @@ def write_wav(path: Path, frames: list, sr: int = SAMPLE_RATE) -> None:
 
 
 def record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
-               stop_check=None, flush_on_mute: bool = False) -> None:
+               stop_check=None, flush_on_mute: bool = False,
+               on_partial=None) -> None:
     """Record one utterance to a 16 kHz mono WAV, ending on trailing silence.
 
     Raises VoiceAborted if stop_check reports a reason, VoiceError on audio
@@ -48,6 +69,9 @@ def record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
     if microphone input is muted. With flush_on_mute=True, speech already
     captured when the user presses mute is still written to the WAV instead of
     being discarded (the microphone stream closes immediately either way).
+    While speech is active, on_partial(frames_copy, speech_started_at) is called
+    about once per PARTIAL_INTERVAL_SECONDS for best-effort live transcription;
+    callback errors are ignored and never abort capture.
     """
     if control_state.MIC_STATE.is_muted():
         raise voice_errors.MicMuted()
@@ -70,6 +94,9 @@ def record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
     elapsed = 0.0
     pre_roll = deque(maxlen=6)
     captured: list = []
+    speech_started_at = 0.0
+    next_partial_frames = 0
+    partial_interval_frames = max(1, int(round(PARTIAL_INTERVAL_SECONDS / block_seconds)))
 
     try:
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
@@ -97,6 +124,8 @@ def record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
                             started = True
                             captured = list(pre_roll)
                             silence_frames = 0
+                            speech_started_at = time.time()
+                            next_partial_frames = len(captured) + partial_interval_frames
                     else:
                         speech_run = 0
                         pre_roll.append(x)
@@ -111,6 +140,12 @@ def record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
                         silence_frames += 1
                     else:
                         silence_frames = 0
+                    if on_partial is not None and len(captured) >= next_partial_frames:
+                        next_partial_frames = len(captured) + partial_interval_frames
+                        try:
+                            on_partial(list(captured), speech_started_at)
+                        except Exception:
+                            pass
                     if silence_frames * block_seconds >= silence_seconds:
                         break
 
