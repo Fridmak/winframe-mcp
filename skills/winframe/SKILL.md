@@ -53,6 +53,10 @@ active. Do not work around a refusal with shell commands.
   `region=...` over full-screen captures when possible.
 - Prefer background routing (window messages / UI Automation). Real cursor
   movement is a brief fallback and restores the user's pointer/focus.
+- For whole-page summaries do not rely on one viewport screenshot: read the full
+  page text (browser/DOM snapshot, or select-all + copy and read the clipboard
+  via `winframe_system`, or scroll and capture successive screens), then narrate
+  with `voice_say(wait=False)` chunks so speech starts before all reading ends.
 - Downloads, installs, and launching installers require user approval through
   `privileged_action`; never bypass the approval dialog.
 - Stop if any tool reports `FAILSAFE`; the user hit the emergency stop.
@@ -124,8 +128,15 @@ Dialogue timing rules:
 - `voice_listen(timeout_seconds=20, include_queued=False)` — waits only for a
   NEW utterance captured after the call starts. Use it when you explicitly do
   not want to speak; in dialogue prefer `voice_turn`.
-- `voice_say(text, voice="", rate=None)` — one-way TTS announcement; works
-  while the microphone is muted.
+- `voice_say(text, voice="", rate=None, wait=True)` — one-way TTS announcement;
+  works while the microphone is muted. With `wait=False` it validates the text
+  and returns `QUEUED: <preview>` immediately: a singleton background worker
+  plays queued chunks in order while you keep calling desktop/browser tools and
+  enqueue more. Use this for streaming narration (enqueue an opening line, read
+  the rest of a page, enqueue details). The queue clears on barge-in, manual
+  stop, pause/close or HUD loss; `voice_status.speech_queue_pending` shows how
+  many chunks are waiting. Blocking `voice_say` still returns `SPOKEN:` when
+  playback finishes.
 - `voice_ask(text, timeout_seconds=20)` — older speak-question-then-listen
   wrapper; prefer `voice_turn` for live dialogue.
 - `voice_status()` — read-only setup diagnostics; works while paused/closed.

@@ -203,7 +203,7 @@ def request_speech_interrupt(source: str = "manual") -> None:
 def clear_runtime_files() -> None:
     """Remove HUD, activity and voice markers written for an active session."""
     for path in (paths.HUD_PATH, paths.ACTIVITY_PATH, paths.VOICE_STATE_PATH,
-                 paths.VOICE_LIVE_PATH):
+                 paths.VOICE_LIVE_PATH, paths.SPEECH_QUEUE_PATH):
         try:
             path.unlink()
         except OSError:

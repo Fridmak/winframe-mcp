@@ -155,14 +155,13 @@ def _interrupt_requested(since: float) -> str | None:
         return None
 
 
-def speak(text: str, voice: str | None = None, rate: int | None = None,
-          stop_check=None) -> None:
-    """Speak text aloud through Windows SAPI and block until playback finishes.
+def validate_speech_request(text: str, voice: str | None = None,
+                             rate: int | None = None) -> tuple[str, str, int | None]:
+    """Validate TTS input and return normalized (text, voice, rate or None).
 
-    rate: integer -10..10 (0 normal; negative slower, positive faster) or None
-    to use the user's persisted HUD rate setting. Raises VoiceError for invalid
-    input, busy audio lock or SAPI failure; VoiceAborted on pause/close/HUD loss;
-    VoiceInterrupted when the user speaks over playback or presses stop.
+    text must be non-empty, at most MAX_SPEAK_CHARS and contain no NUL; voice
+    must be an empty or short single-line description; rate is None (use the
+    persisted setting) or an integer -10..10. Raises VoiceError on invalid input.
     """
     normalized = (text or "").strip()
     if not normalized:
@@ -177,7 +176,7 @@ def speak(text: str, voice: str | None = None, rate: int | None = None,
         raise voice_errors.VoiceError(
             "voice name must be a short single-line SAPI voice description")
     if rate is None:
-        rate_value = control_state.RATE_STATE.get()
+        rate_value = None
     else:
         try:
             rate_value = int(rate)
@@ -186,6 +185,22 @@ def speak(text: str, voice: str | None = None, rate: int | None = None,
                 "rate must be an integer from -10 to 10") from exc
         if not -10 <= rate_value <= 10:
             raise voice_errors.VoiceError("rate must be an integer from -10 to 10")
+    return normalized, selected_voice, rate_value
+
+
+def speak(text: str, voice: str | None = None, rate: int | None = None,
+          stop_check=None) -> None:
+    """Speak text aloud through Windows SAPI and block until playback finishes.
+
+    rate: integer -10..10 (0 normal; negative slower, positive faster) or None
+    to use the user's persisted HUD rate setting. Raises VoiceError for invalid
+    input, busy audio lock or SAPI failure; VoiceAborted on pause/close/HUD loss;
+    VoiceInterrupted when the user speaks over playback or presses stop.
+    """
+    normalized, selected_voice, rate_value = validate_speech_request(
+        text, voice, rate)
+    if rate_value is None:
+        rate_value = control_state.RATE_STATE.get()
     reason = winproc.stop_reason(stop_check)
     if reason:
         raise voice_errors.VoiceAborted(reason)

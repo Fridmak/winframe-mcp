@@ -64,7 +64,11 @@ Two local MCP servers:
   older speak-question-then-listen wrapper (speech captured while the question
   is still playing counts); every `USER_SAID` result includes
   `TIMING: age_seconds=..., said_at=...` so stale queued speech is not mistaken
-  for a fresh answer; `voice_say` speaks through Windows SAPI; `voice_status`
+  for a fresh answer; `voice_say` speaks through Windows SAPI, and
+  `voice_say(wait=False)` returns `QUEUED: ...` immediately for ordered
+  background playback while the agent keeps calling desktop tools and enqueuing
+  more chunks (queue stops and clears on barge-in, manual stop, pause/close or
+  HUD loss; `voice_status` reports `speech_queue_pending`); `voice_status`
   reports Hex/model/microphone/daemon/inbox/rate readiness (read-only, works
   while paused).
   HUD «Медленнее»/«Быстрее» buttons adjust the persisted speech rate (-10..10,
@@ -139,7 +143,7 @@ It performs:
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved) and copies the bundled
    agent skill to `~/.config/opencode/skills/winframe/SKILL.md`;
-4. runs the test suite (172 tests).
+4. runs the test suite (176 tests).
 
 ## Requirements
 
@@ -172,7 +176,8 @@ State files live in `%LOCALAPPDATA%\winframe`:
 older than 1 h are cleaned at server startup), persistent
 `voice-mute.json` (user microphone mute), `voice-rate.json` (persisted SAPI
 speech rate), `voice-inbox.json` (shared queue of
-up to 20 background transcripts), transient `voice-interrupt.json` (stop
+up to 20 background transcripts), `voice-speech-queue.json` (transient ordered
+async speech queue), transient `voice-interrupt.json` (stop
 request) and `voice-daemon.json` (listener pid/code stamp used to replace a
 stale listener after updates), `voice-daemon.log` (daemon diagnostics), plus `sessions/` markers for connected MCP server
 processes and tray icons. `actions.log` in the repo directory is rotated

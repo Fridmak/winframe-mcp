@@ -63,9 +63,16 @@
     `busy`, `model-not-ready`, HTTP 429), best-effort partial transcription,
     and `transcribe` via `winproc.run_monitored` as CLI fallback (also retried
     when Hex reports another transcription in progress).
-  - `voice_tts.py` — SAPI helper process (`--tts-worker`), voice listing,
-    `speak` orchestration, audio mutex, rate override/default and manual/barge-in
+  - `voice_tts.py` — SAPI helper process (`--tts-worker`), speech request
+    validation (`validate_speech_request`), voice listing, `speak`
+    orchestration, audio mutex, rate override/default and manual/barge-in
     interrupt handling.
+  - `voice_speech.py` — persistent ordered background speech queue
+    (`voice-speech-queue.json`, mutexes `Local\WinFrameSpeechQueue` /
+    `Local\WinFrameSpeechWorker`) and singleton `voice.py --speech-worker`
+    process that speaks items sequentially via `voice_tts.speak`, retries when
+    the audio lock is busy, and clears the queue on interrupt/abort/pause/close.
+    Backs `voice_say(wait=False)` (`QUEUED: ...`).
   - `voice_daemon.py` — singleton background listener (`--daemon`, mutex
     `Local\WinFrameVoiceDaemon`): ambient capture, HUD heartbeat, barge-in
     monitor, one-slot live partial transcription (0.5 s snapshots from the last
@@ -75,9 +82,10 @@
     transcription jobs into the inbox (serialized behind `_PARTIAL_LOCK` so
     they never race a partial transcription for Hex), stale-version replacement
     via `voice-daemon.json`.
-  - `voice.py` — thin facade and CLI dispatcher: `inbox`/`listen_message`/
-    `status`/`cleanup_startup`, CLI modes `--tts-worker`, `--tts-voices`,
-    `--daemon`.
+  - `voice.py` — thin facade and CLI dispatcher:
+    `inbox`/`listen_message`/`validate_listen_timeout`/`status`/
+    `cleanup_startup`, CLI modes `--tts-worker`, `--tts-voices`,
+    `--speech-worker`, `--daemon`.
   - `voice_tools.py` — MCP voice tool registration (`voice_turn`, `voice_say`,
     `voice_listen`, `voice_inbox`, `voice_ask`, `voice_status`), timing
     metadata, recent-turn queue merging, timeout validation and error mapping,
@@ -123,6 +131,10 @@
 - `voice-inbox.json` — shared queue of up to 20 background transcripts
   (`{id, text, created_at, duration}`), oldest first; serialized by
   `Local\WinFrameVoiceInbox` and consumed by `voice_inbox`/`voice_listen`.
+- `voice-speech-queue.json` — transient ordered queue of async speech items
+  (`{id, text, voice, rate, created_at}`, at most 30) consumed by the singleton
+  `voice.py --speech-worker`; cleared on barge-in, manual stop, pause/close or
+  HUD loss and removed by `clear_runtime_files`.
 - `voice-interrupt.json` — transient `{at, pid, source}` request that stops an
   in-flight SAPI utterance; written by barge-in, `Ctrl+Alt+S` or the HUD
   stop-speech button and removed by `speak` when it finishes.

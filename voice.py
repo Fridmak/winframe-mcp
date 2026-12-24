@@ -9,7 +9,7 @@ Responsibilities are split into focused modules:
 - ``voice_daemon`` - singleton background listener and queue producer
 
 The CLI is dispatched here for the helper/daemon processes:
-``voice.py --tts-worker``, ``--tts-voices``, ``--daemon``.
+``voice.py --tts-worker``, ``--tts-voices``, ``--speech-worker``, ``--daemon``.
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import voice_audio
 import voice_daemon
 import voice_engine
 import voice_errors
+import voice_speech
 import voice_store
 import voice_tts
 import winproc
@@ -48,6 +49,8 @@ def cleanup_startup() -> None:
                 and not voice_daemon.daemon_running()):
             voice_store.clear_activity()
             voice_store.clear_live()
+        if not voice_speech.worker_running():
+            voice_speech.clear_queue()
     except Exception:
         pass
     voice_store.cleanup_temp()
@@ -209,6 +212,8 @@ def status() -> dict:
         "tts_rate": 0,
         "daemon_running": False,
         "inbox_pending": 0,
+        "speech_queue_pending": 0,
+        "speech_worker_running": False,
         "activity": voice_store.read_activity(),
         "live": voice_store.read_live(),
     }
@@ -223,6 +228,8 @@ def status() -> dict:
     try:
         result["daemon_running"] = voice_daemon.daemon_running()
         result["inbox_pending"] = voice_store.inbox_count()
+        result["speech_queue_pending"] = voice_speech.queue_count()
+        result["speech_worker_running"] = voice_speech.worker_running()
     except Exception:
         pass
     try:
@@ -280,6 +287,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tts-worker", action="store_true")
     parser.add_argument("--tts-voices", action="store_true")
+    parser.add_argument("--speech-worker", action="store_true")
     parser.add_argument("--daemon", action="store_true")
     parser.add_argument("--voice", default="")
     parser.add_argument("--rate", type=int, default=0)
@@ -289,6 +297,8 @@ def _main(argv: list[str] | None = None) -> int:
         return voice_tts.tts_worker_say(text, args.voice, args.rate)
     if args.tts_voices:
         return voice_tts.tts_worker_voices()
+    if args.speech_worker:
+        return voice_speech.speech_worker_loop()
     if args.daemon:
         return voice_daemon.daemon_loop()
     parser.print_help()

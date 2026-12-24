@@ -10,6 +10,7 @@ from typing import Callable
 import control_state
 import voice
 import voice_errors
+import voice_speech
 import voice_store
 import voice_tts
 
@@ -104,9 +105,16 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
             audit("VOICE_ERROR", action=action, error=str(exc)[:240])
             return f"error: {exc}"
 
-    def say_impl(text: str, voice_name: str = "", rate: int | None = None) -> str:
+    def say_impl(text: str, voice_name: str = "", rate: int | None = None,
+                 wait: bool = True) -> str:
         normalized = (text or "").strip()
         effective_rate = control_state.RATE_STATE.get() if rate is None else rate
+        if not wait:
+            item = voice_speech.enqueue(normalized, voice=voice_name or None,
+                                        rate=rate)
+            audit("VOICE_SAY_QUEUED", chars=len(item["text"]),
+                  rate=effective_rate, pending=voice_speech.queue_count())
+            return f"QUEUED: {item['text'][:160]}"
         voice_tts.speak(normalized, voice=voice_name or None, rate=rate,
                         stop_check=ctx.stop_reason)
         audit("VOICE_SAY", chars=len(normalized), rate=effective_rate)
@@ -186,8 +194,9 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
 
     @mcp.tool()
     @guard
-    def voice_say(text: str, voice: str = "", rate: int | None = None) -> str:
-        """Speak text aloud once through the local Windows SAPI voice (blocks until done).
+    def voice_say(text: str, voice: str = "", rate: int | None = None,
+                  wait: bool = True) -> str:
+        """Speak text through the local Windows SAPI voice; optionally enqueue it.
 
         text: plain text to speak, 1-1500 characters. voice: optional case-insensitive
         SAPI voice description fragment from voice_status `tts_voices`; an empty or
@@ -195,15 +204,22 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
         system default. rate: optional integer -10..10 (0 normal; negative slower,
         positive faster); omit to use the user's persisted HUD speech-rate setting
         (default 0, shown in voice_status.tts_rate).
-        Returns "SPOKEN: <preview>", "VOICE_INTERRUPTED: ..." when playback stops
-        because the user started speaking for ~2 s or pressed the stop button/hotkey
-        (call voice_inbox/voice_listen to read the interrupting speech),
+        wait=True (default) blocks until playback finishes and returns
+        "SPOKEN: <preview>". wait=False validates and enqueues the text for ordered
+        background playback, returning "QUEUED: <preview>" immediately so the agent
+        can keep calling desktop/browser tools and enqueue more chunks while speech
+        plays; queued items play sequentially, are reported by
+        voice_status.speech_queue_pending, and are cleared on barge-in, manual stop,
+        pause/close or HUD loss.
+        Also returns "VOICE_INTERRUPTED: ..." when blocking playback stops because
+        the user started speaking for ~2 s or pressed the stop button/hotkey (call
+        voice_turn/voice_inbox/voice_listen to read the interrupting speech),
         "VOICE_ABORTED: ..." if the user pauses/closes access or hides the HUD
         during playback, or "error: ...". Audio stays local and does not change
         focus or clipboard. Works even while microphone input is muted. Prefer
-        voice_turn for spoken dialogue and questions; use voice_say for one-way
-        announcements."""
-        return voice_call("say", lambda: say_impl(text, voice, rate))
+        voice_turn for spoken dialogue and questions; use voice_say(wait=False)
+        for streaming narration while continuing other tool work."""
+        return voice_call("say", lambda: say_impl(text, voice, rate, wait))
 
     @mcp.tool()
     @guard

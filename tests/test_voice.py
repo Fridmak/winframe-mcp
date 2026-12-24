@@ -17,6 +17,7 @@ import paths
 import voice_audio
 import voice_daemon
 import voice_engine
+import voice_speech
 import voice_store
 import voice_tts
 import winproc
@@ -47,8 +48,17 @@ def voice_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice_daemon, "TENTATIVE_CAPTURES", [])
     monkeypatch.setattr(paths, "SPEECH_INTERRUPT_PATH",
                         tmp_path / "voice-interrupt.json")
+    monkeypatch.setattr(paths, "SPEECH_QUEUE_PATH",
+                        tmp_path / "voice-speech-queue.json")
     monkeypatch.setattr(paths, "HUD_PATH", tmp_path / "hud.json")
     monkeypatch.setattr(paths, "ACTIVITY_PATH", tmp_path / "activity.json")
+    monkeypatch.setattr(voice_speech, "SPEECH_QUEUE_MUTEX",
+                        f"Local\\WinFrameSpeechQueueTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice_speech, "SPEECH_WORKER_MUTEX",
+                        f"Local\\WinFrameSpeechWorkerTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice_speech, "SPEECH_WORKER_LAUNCH_MUTEX",
+                        f"Local\\WinFrameSpeechWorkerLaunchTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice_speech, "ensure_worker", lambda: True)
     monkeypatch.setattr(control_state, "STATE",
                         control_state.ControlState(tmp_path / "control-state.json"))
     monkeypatch.setattr(control_state, "MIC_STATE",
@@ -529,6 +539,94 @@ def test_daemon_partial_snapshot_truncates_long_speech(voice_env, monkeypatch):
         voice_daemon.invalidate_live()
 
 
+def test_speech_queue_validates_and_keeps_order(voice_env):
+    voice_speech.clear_queue()
+    first = voice_speech.enqueue("  Первая  ", voice="Irina", rate=2)
+    second = voice_speech.enqueue("Вторая")
+    assert first["text"] == "Первая" and first["voice"] == "Irina"
+    assert first["rate"] == 2 and second["rate"] is None
+    assert voice_speech.queue_count() == 2
+    assert voice_speech.pop_next()["text"] == "Первая"
+    assert voice_speech.pop_next()["text"] == "Вторая"
+    assert voice_speech.pop_next() is None
+    for bad_kwargs in ({"text": ""}, {"text": "ок", "rate": 11},
+                       {"text": "ок", "voice": "bad\nname"}):
+        with pytest.raises(voice_errors.VoiceError):
+            voice_speech.enqueue(**bad_kwargs)
+    for index in range(voice_speech.MAX_SPEECH_QUEUE_ITEMS):
+        voice_speech.enqueue(f"m{index}")
+    with pytest.raises(voice_errors.VoiceError, match="speech queue is full"):
+        voice_speech.enqueue("лишняя")
+    voice_speech.clear_queue()
+    assert voice_speech.queue_count() == 0
+
+
+def test_speech_worker_speaks_in_order_and_clears_on_interrupt(voice_env, monkeypatch):
+    spoken = []
+    second_spoken = threading.Event()
+    stop_flag = threading.Event()
+
+    def fake_speak(text, voice=None, rate=None, stop_check=None):
+        spoken.append(text)
+        assert stop_check() is None
+        if text == "вторая":
+            second_spoken.set()
+            raise voice_errors.VoiceInterrupted()
+
+    def fake_gate():
+        return "paused by the user" if stop_flag.is_set() else None
+
+    monkeypatch.setattr(voice_tts, "speak", fake_speak)
+    monkeypatch.setattr(voice_speech, "gate_reason", fake_gate)
+    monkeypatch.setattr(voice_speech, "WORKER_POLL_SECONDS", 0.01)
+    voice_speech.enqueue("первая", rate=1)
+    voice_speech.enqueue("вторая")
+    voice_speech.enqueue("третья")
+    worker = threading.Thread(target=voice_speech.speech_worker_loop, daemon=True)
+    worker.start()
+    try:
+        assert second_spoken.wait(timeout=2)
+        deadline = time.monotonic() + 2.0
+        while voice_speech.queue_count() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert voice_speech.queue_count() == 0
+    finally:
+        stop_flag.set()
+        worker.join(timeout=2)
+    assert spoken == ["первая", "вторая"]
+
+
+def test_speech_worker_requeues_when_audio_lock_busy(voice_env, monkeypatch):
+    calls = []
+    retried = threading.Event()
+    stop_flag = threading.Event()
+
+    def fake_speak(text, voice=None, rate=None, stop_check=None):
+        calls.append(text)
+        if len(calls) == 1:
+            raise voice_errors.VoiceError(
+                "voice audio is already in use by another WinFrame session; try again")
+        retried.set()
+
+    def fake_gate():
+        return "paused by the user" if stop_flag.is_set() else None
+
+    monkeypatch.setattr(voice_tts, "speak", fake_speak)
+    monkeypatch.setattr(voice_speech, "gate_reason", fake_gate)
+    monkeypatch.setattr(voice_speech, "WORKER_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(voice_speech, "AUDIO_BUSY_RETRY_SECONDS", 0.01)
+    voice_speech.enqueue("один")
+    worker = threading.Thread(target=voice_speech.speech_worker_loop, daemon=True)
+    worker.start()
+    try:
+        assert retried.wait(timeout=2)
+    finally:
+        stop_flag.set()
+        worker.join(timeout=2)
+    assert calls == ["один", "один"]
+    assert voice_speech.queue_count() == 0
+
+
 def test_daemon_status_roundtrip(voice_env):
     voice_daemon.write_daemon_status()
     status = voice_store.read_daemon_status()
@@ -981,6 +1079,8 @@ def test_status_snapshot(voice_env, monkeypatch):
     assert data["microphone_muted"] is False
     assert data["daemon_running"] is True
     assert data["inbox_pending"] == 2
+    assert data["speech_queue_pending"] == 0
+    assert data["speech_worker_running"] is False
     assert data["model"] and data["language"]
     assert data["input_error"] is None and data["output_error"] is None
     control_state.MIC_STATE.set_muted(True)
@@ -1062,6 +1162,15 @@ def server_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice_daemon, "TENTATIVE_CAPTURES", [])
     monkeypatch.setattr(paths, "SPEECH_INTERRUPT_PATH",
                         tmp_path / "voice-interrupt.json")
+    monkeypatch.setattr(paths, "SPEECH_QUEUE_PATH",
+                        tmp_path / "voice-speech-queue.json")
+    monkeypatch.setattr(voice_speech, "SPEECH_QUEUE_MUTEX",
+                        f"Local\\WinFrameSpeechQueueToolTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice_speech, "SPEECH_WORKER_MUTEX",
+                        f"Local\\WinFrameSpeechWorkerToolTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice_speech, "SPEECH_WORKER_LAUNCH_MUTEX",
+                        f"Local\\WinFrameSpeechWorkerLaunchToolTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(voice_speech, "ensure_worker", lambda: True)
     state_dir = tmp_path / "state"
     state_dir.mkdir(exist_ok=True)
     monkeypatch.setattr(paths, "STATE_DIR", state_dir)
@@ -1148,6 +1257,24 @@ def test_server_voice_listen_fresh_only_vs_include_queued(server_env, monkeypatc
     assert seen[1] is None
     age_text = queued.split("age_seconds=", 1)[1].split(",", 1)[0]
     assert float(age_text) >= 29.0
+
+
+def test_server_voice_say_wait_false_queues_without_speaking(server_env, monkeypatch):
+    server, _ = server_env
+    spoken = []
+    queued = []
+    monkeypatch.setattr(voice_tts, "speak", lambda *a, **k: spoken.append(1))
+
+    def fake_enqueue(text, voice=None, rate=None):
+        queued.append((text, voice, rate))
+        return {"id": "1", "text": text, "voice": voice or "", "rate": rate}
+
+    monkeypatch.setattr(voice_speech, "enqueue", fake_enqueue)
+    monkeypatch.setattr(voice_speech, "queue_count", lambda: len(queued))
+    out = server.voice_say("  Привет  ", voice="Irina", rate=2, wait=False)
+    assert out == "QUEUED: Привет"
+    assert queued == [("Привет", "Irina", 2)]
+    assert spoken == []
 
 
 def test_server_voice_say_default_rate_is_user_setting(server_env, monkeypatch):
@@ -1499,16 +1626,18 @@ def test_close_runtime_files_clears_voice_marker(tmp_path, monkeypatch):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     for name in ("hud.json", "activity.json", "voice.json", "unrelated.txt",
-                 "voice-mute.json", "voice-live.json"):
+                 "voice-mute.json", "voice-live.json", "voice-speech-queue.json"):
         (state_dir / name).write_text("{}", encoding="utf-8")
     monkeypatch.setattr(paths, "HUD_PATH", state_dir / "hud.json")
     monkeypatch.setattr(paths, "ACTIVITY_PATH", state_dir / "activity.json")
     monkeypatch.setattr(paths, "VOICE_STATE_PATH", state_dir / "voice.json")
     monkeypatch.setattr(paths, "VOICE_LIVE_PATH", state_dir / "voice-live.json")
+    monkeypatch.setattr(paths, "SPEECH_QUEUE_PATH", state_dir / "voice-speech-queue.json")
     control_state.clear_runtime_files()
     assert not (state_dir / "hud.json").exists()
     assert not (state_dir / "activity.json").exists()
     assert not (state_dir / "voice.json").exists()
     assert not (state_dir / "voice-live.json").exists()
+    assert not (state_dir / "voice-speech-queue.json").exists()
     assert (state_dir / "unrelated.txt").exists()
     assert (state_dir / "voice-mute.json").exists()

@@ -293,9 +293,13 @@ VOICE (optional local speech):
     `voice_listen` waits for a NEW utterance after the call starts (older queued
     messages are left for voice_inbox; pass include_queued=True only if you
     intentionally want the oldest queued item); `voice_ask` is the older
-    speak-question-then-listen wrapper; `voice_say` only speaks one-way
-    announcements; `voice_status` reports Hex/model/microphone/daemon/inbox
-    diagnostics.
+    speak-question-then-listen wrapper; `voice_say` speaks one-way
+    announcements, and `voice_say(wait=False)` returns "QUEUED: ..." immediately
+    for ordered background playback so you can keep calling desktop/browser
+    tools and enqueue more chunks while speech plays (the queue stops and clears
+    on barge-in, manual stop, pause/close or HUD loss; voice_status reports
+    speech_queue_pending); `voice_status` reports
+    Hex/model/microphone/daemon/inbox diagnostics.
   * Every USER_SAID result includes `TIMING: age_seconds=..., said_at=...` (and
     voice_inbox includes the same fields per message). Check age_seconds: a
     message older than a few seconds is queued speech from earlier, not an

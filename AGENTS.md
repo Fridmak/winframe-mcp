@@ -23,7 +23,12 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   visible or control is paused. Do not try to work around that via shell.
 - Voice tools (`voice_turn`, `voice_say`, `voice_listen`, `voice_ask`,
   `voice_inbox`) stay behind the same HUD/pause/close gate and are local-only
-  (Hex transcription + Windows SAPI). In live voice dialogue use
+  (Hex transcription + Windows SAPI). For streaming narration while continuing
+  desktop/browser work, call `voice_say(..., wait=False)`: it returns
+  `QUEUED: ...` immediately, a singleton speech worker plays chunks in order,
+  and the queue clears on barge-in, manual stop, pause/close or HUD loss;
+  `voice_say(wait=True)` (default) still blocks until playback finishes. In
+  live voice dialogue use
   `voice_turn(say="...", timeout_seconds=15)` as the single call per turn: it
   first returns unconsumed speech from the last 20 s (merged) or waits while a
   live partial shows the user is still speaking, without speaking `say`;
@@ -70,9 +75,9 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 - `pytest` must stay green; tests live in `tests/`. Voice tests use a fake
   audio stream and never open real microphones or speakers.
 - `voice_daemon.py` uses the running Hex local API for fast/partial
-  transcription with `hex transcribe` CLI fallback, and `voice_tts.py` runs a
-  short-lived SAPI worker for TTS; `sounddevice` is pinned in
-  `requirements.txt`. Modules access runtime paths through `paths` and shared
+  transcription with `hex transcribe` CLI fallback, `voice_speech.py` owns the
+  async TTS queue worker, and `voice_tts.py` runs a short-lived SAPI worker
+  for TTS; `sounddevice` is pinned in `requirements.txt`. Modules access runtime paths through `paths` and shared
   state through `control_state` rather than importing each other's globals.
 - The OpenCode skill for agents using this MCP lives in
   `skills/winframe/SKILL.md`; `install/register_opencode.py` copies it to

@@ -53,7 +53,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
   время озвучки вопроса тоже считается); в каждом `USER_SAID` есть
   `TIMING: age_seconds=..., said_at=...`, чтобы старое сообщение из очереди не
   принять за свежий ответ. `voice_say`
-  озвучивает текст через Windows SAPI, `voice_status` показывает готовность
+  озвучивает текст через Windows SAPI, а `voice_say(wait=False)` сразу
+  возвращает `QUEUED: ...` и ставит текст в упорядоченную фоновую очередь —
+  агент продолжает работать с инструментами и добавлять следующие куски, пока
+  речь воспроизводится (очередь очищается при перебивании, ручной остановке,
+  паузе/закрытии доступа или пропаже плашки; `voice_status` показывает
+  `speech_queue_pending`). `voice_status` показывает готовность
   Hex/модели/микрофона/слушателя/очереди/скорости речи (только чтение, работает
   и на паузе). Кнопки HUD «Медленнее»/«Быстрее» меняют сохраняемую скорость речи
   (-10..10, по умолчанию 0 = обычная); значение видно на HUD и в
@@ -112,7 +117,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 Скрипт создаёт `.venv`, ставит зависимости, ставит и патчит `windows-mcp==0.9.1`,
 прописывает оба сервера в `~/.config/opencode/opencode.json` (с бэкапом
 `.bak-mcp-install`), копирует скилл агента в
-`~/.config/opencode/skills/winframe/SKILL.md`, запускает тесты (172).
+`~/.config/opencode/skills/winframe/SKILL.md`, запускает тесты (176).
 
 Файлы состояния лежат в `%LOCALAPPDATA%\winframe`: `control-state.json`,
 `hud.json`, `activity.json`, `hud-pos.json`, временные `voice.json`,
@@ -121,7 +126,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 постоянный `voice-mute.json` (выключатель микрофона
 пользователем), `voice-rate.json` (скорость речи SAPI), `voice-inbox.json`
 (общая очередь до 20 фоновых расшифровок), временный `voice-interrupt.json`
-(запрос остановки речи), `voice-daemon.json` (pid и версия кода слушателя для
+(запрос остановки речи), `voice-speech-queue.json` (очередь асинхронной
+озвучки), `voice-daemon.json` (pid и версия кода слушателя для
 замены устаревшего процесса после обновления), `voice-daemon.log`
 (диагностика слушателя), `sessions/` (маркеры подключённых
 MCP-серверов) и иконки трея. `actions.log` в папке репозитория ротируется
