@@ -258,13 +258,20 @@ VOICE (optional local speech):
     transcribes it on-device with Hex, and queues each utterance in the shared
     voice inbox even while you are busy or not calling a voice tool.
   * `voice_inbox(timeout_seconds=0, consume=True)` returns queued utterances as
-    JSON: {"messages": [{"text": ..., "age_seconds": ...}],
+    JSON: {"messages": [{"text": ..., "age_seconds": ..., "said_at": ...}],
     "microphone_muted": bool}. Call `voice_inbox()` at the start of every turn in
     voice mode, between long task steps, and before telling the user you are
     finished; handle queued user speech before continuing. `voice_listen` waits
-    for and consumes the next queued/live utterance; `voice_ask` speaks a question
-    then waits for a fresh reply; `voice_say` only speaks; `voice_status` reports
+    for a NEW utterance after the call starts (older queued messages are left for
+    voice_inbox; pass include_queued=True only if you intentionally want the
+    oldest queued item); `voice_ask` speaks a question then waits for a fresh
+    reply; `voice_say` only speaks; `voice_status` reports
     Hex/model/microphone/daemon/inbox diagnostics.
+  * Every USER_SAID result includes `TIMING: age_seconds=..., said_at=...` (and
+    voice_inbox includes the same fields per message). Check age_seconds: a
+    message older than a few seconds is queued speech from earlier, not an
+    immediate answer to your last question. Never present stale queued speech as
+    a fresh reply; use the timestamps to decide what it responds to.
   * Use voice only when the user asks to talk by voice or the session is already
     a voice conversation. Do not switch ordinary text requests to speech. Keep
     spoken turns to 1-3 short sentences, one question at a time. Use
@@ -1507,14 +1514,37 @@ def _voice_say_impl(text: str, voice_name: str = "", rate: int = 0) -> str:
     return f"SPOKEN: {normalized[:160]}"
 
 
+def _voice_timing(created_at) -> tuple[float, str]:
+    try:
+        created = float(created_at or 0)
+    except (TypeError, ValueError):
+        created = 0.0
+    age = max(0.0, time.time() - created) if created > 0 else 0.0
+    try:
+        said_at = (datetime.fromtimestamp(created).astimezone().isoformat(timespec="seconds")
+                   if created > 0 else "unknown")
+    except (OSError, OverflowError, ValueError):
+        said_at = "unknown"
+    return age, said_at
+
+
+def _format_voice_message(message: dict, action: str) -> str:
+    text = str(message.get("text") or "")
+    age, said_at = _voice_timing(message.get("created_at"))
+    _audit("VOICE_LISTEN", action=action, chars=len(text),
+           age_seconds=round(age, 1), said_at=said_at)
+    return (f"USER_SAID: {text}\n"
+            f"TIMING: age_seconds={age:.1f}, said_at={said_at}")
+
+
 def _voice_listen_impl(timeout_seconds: float = 20.0,
-                       min_created_at: float | None = None) -> str:
-    transcript = voice_io.listen(
+                       min_created_at: float | None = None,
+                       action: str = "listen") -> str:
+    message = voice_io.listen_message(
         timeout_seconds=timeout_seconds, stop_check=_voice_stop_reason,
         min_created_at=min_created_at,
     )
-    _audit("VOICE_LISTEN", chars=len(transcript))
-    return f"USER_SAID: {transcript}"
+    return _format_voice_message(message, action)
 
 
 @mcp.tool()
@@ -1539,20 +1569,24 @@ def voice_say(text: str, voice: str = "", rate: int = 0) -> str:
 
 @mcp.tool()
 @_guard
-def voice_listen(timeout_seconds: float = 20.0) -> str:
-    """Wait for and consume the next utterance captured by the background listener.
+def voice_listen(timeout_seconds: float = 20.0, include_queued: bool = False) -> str:
+    """Wait for and consume a NEW utterance captured by the background listener.
 
-    timeout_seconds: total wait when no queued utterance is available, 3..120
-    (default 20). While control is active, the HUD is visible and the microphone
-    is enabled, the background listener continuously transcribes speech with the
-    local Hex app and queues it; an already queued message returns immediately.
-    Returns "USER_SAID: <transcript>", including messages captured just before the
-    microphone was muted, "NO_SPEECH: ..." when no queued or live utterance
-    arrives before the timeout, "VOICE_ABORTED: ..." if the user pauses/closes
-    access or hides the HUD, "MIC_MUTED: ..." when the microphone is muted with
-    no queued/pre-mute speech (after a short flush grace), or "error: ...".
-    Temporary WAVs are deleted and nothing is uploaded."""
-    return _voice_call("listen", lambda: _voice_listen_impl(timeout_seconds))
+    timeout_seconds: total wait for fresh speech, 3..120 (default 20). By default
+    only speech captured after this call is returned; older queued messages stay
+    in the inbox for voice_inbox, so stale words are not mistaken for a reply.
+    include_queued=True instead returns the oldest queued message immediately
+    when one exists. While control is active, the HUD is visible and the
+    microphone is enabled, the background listener continuously transcribes
+    speech with the local Hex app and queues it; speech captured just before a
+    microphone mute is still delivered.
+    Returns "USER_SAID: <transcript>\\nTIMING: age_seconds=..., said_at=...",
+    "NO_SPEECH: ..." on timeout, "VOICE_ABORTED: ..." if paused/closed/HUD
+    hidden, "MIC_MUTED: ..." when muted with nothing queued/captured, or
+    "error: ...". Check age_seconds before treating speech as a fresh reply."""
+    since = None if include_queued else time.time()
+    return _voice_call("listen", lambda: _voice_listen_impl(
+        timeout_seconds, min_created_at=since))
 
 
 @mcp.tool()
@@ -1565,19 +1599,23 @@ def voice_inbox(timeout_seconds: float = 0.0, consume: bool = True) -> str:
     even while you are busy or another tool is running. timeout_seconds (0..120,
     default 0) optionally waits for at least one message. consume=True (default)
     removes returned messages from the shared inbox; consume=False peeks.
-    Returns JSON {"messages": [{"text": ..., "age_seconds": ...}],
-    "microphone_muted": bool}; an empty list means nothing was said. Works with
-    already queued messages even while the microphone is muted. Returns
-    "VOICE_ABORTED: ..." if paused/closed/HUD hidden during a wait, or
-    "error: ..."."""
+    Returns JSON {"messages": [{"text": ..., "age_seconds": ..., "said_at": ...}],
+    "microphone_muted": bool}; an empty list means nothing was said. age_seconds
+    tells how long ago the user spoke (large values are old queued speech, not an
+    immediate reply). Works with already queued messages even while the
+    microphone is muted. Returns "VOICE_ABORTED: ..." if paused/closed/HUD hidden
+    during a wait, or "error: ..."."""
     def run() -> str:
         messages = voice_io.inbox(timeout_seconds=timeout_seconds, consume=consume,
                                   stop_check=_voice_stop_reason)
-        now = time.time()
-        queued = [{
-            "text": message.get("text", ""),
-            "age_seconds": round(max(0.0, now - float(message.get("created_at") or 0)), 1),
-        } for message in messages]
+        queued = []
+        for message in messages:
+            age, said_at = _voice_timing(message.get("created_at"))
+            queued.append({
+                "text": message.get("text", ""),
+                "age_seconds": round(age, 1),
+                "said_at": said_at,
+            })
         _audit("VOICE_INBOX", count=len(queued), consume=bool(consume))
         return json.dumps({"messages": queued,
                            "microphone_muted": killswitch.MIC_STATE.is_muted()},
@@ -1597,13 +1635,14 @@ def voice_ask(text: str, timeout_seconds: float = 20.0,
     passed to SAPI; timeout_seconds (3..120, default 20) bounds waiting for the
     reply after the question finishes. Older already-queued messages are ignored
     (read them separately with voice_inbox).
-    Returns the same outcomes as voice_listen ("USER_SAID: ...", "NO_SPEECH: ...",
-    "VOICE_ABORTED: ...", "MIC_MUTED: ...", "error: ..."); if the microphone is
-    muted before the call, nothing is spoken and voice_ask returns "MIC_MUTED: ...".
-    If the user starts speaking over the question (barge-in), playback stops and
-    the interrupting speech is returned as "USER_SAID: ..." once uttered. If
-    VOICE_ABORTED occurs before listening, no reply is awaited. Keep spoken
-    replies short and conversational."""
+    Returns the same outcomes as voice_listen ("USER_SAID: ...\\nTIMING: ...",
+    "NO_SPEECH: ...", "VOICE_ABORTED: ...", "MIC_MUTED: ...", "error: ..."); if
+    the microphone is muted before the call, nothing is spoken and voice_ask
+    returns "MIC_MUTED: ...". If the user starts speaking over the question
+    (barge-in), playback stops and the interrupting speech is returned as
+    "USER_SAID: ..." with fresh timing once uttered. If VOICE_ABORTED occurs
+    before listening, no reply is awaited. Keep spoken replies short and
+    conversational."""
     def run() -> str:
         if killswitch.MIC_STATE.is_muted():
             raise voice_io.MicMuted()
@@ -1614,7 +1653,8 @@ def voice_ask(text: str, timeout_seconds: float = 20.0,
             _audit("VOICE_INTERRUPTED", action="ask", source=exc.source)
             if exc.source != "barge_in":
                 raise
-            return _voice_listen_impl(timeout_seconds, min_created_at=started_at)
+            return _voice_listen_impl(timeout_seconds, min_created_at=started_at,
+                                      action="ask")
         stop = _voice_stop_reason()
         if stop:
             raise voice_io.VoiceAborted(stop)
@@ -1622,7 +1662,8 @@ def voice_ask(text: str, timeout_seconds: float = 20.0,
         stop = _voice_stop_reason()
         if stop:
             raise voice_io.VoiceAborted(stop)
-        return _voice_listen_impl(timeout_seconds, min_created_at=time.time())
+        return _voice_listen_impl(timeout_seconds, min_created_at=time.time(),
+                                  action="ask")
 
     return _voice_call("ask", run)
 

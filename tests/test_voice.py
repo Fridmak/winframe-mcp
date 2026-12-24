@@ -340,7 +340,8 @@ def test_wait_for_message_filters_old_and_times_out(voice_env):
         messages[0]["created_at"] = time.time() - 100
         voice._inbox_write_unlocked(messages)
     assert voice._wait_for_message(0.05, min_created_at=time.time() - 10) is None
-    assert voice._wait_for_message(0.05, min_created_at=time.time() - 200) == "old"
+    found = voice._wait_for_message(0.05, min_created_at=time.time() - 200)
+    assert found["text"] == "old" and found["created_at"] > 0
     assert voice.inbox() == []
 
 
@@ -632,21 +633,45 @@ def test_server_voice_tools_success_paths(server_env, monkeypatch):
         calls["say"] = (text, voice, rate)
         assert stop_check() is None
 
-    def fake_listen(timeout_seconds=20.0, stop_check=None, min_created_at=None):
+    def fake_listen_message(timeout_seconds=20.0, stop_check=None, min_created_at=None):
         listen_calls.append((timeout_seconds, min_created_at))
         assert stop_check() is None
-        return "да, нарисуй"
+        return {"text": "да, нарисуй", "created_at": time.time(), "duration": 1.0}
 
     monkeypatch.setattr(server.voice_io, "speak", fake_speak)
-    monkeypatch.setattr(server.voice_io, "listen", fake_listen)
+    monkeypatch.setattr(server.voice_io, "listen_message", fake_listen_message)
     monkeypatch.setattr(server.time, "sleep", lambda seconds: None)
     assert server.voice_say("  Привет  ", voice="Irina", rate=1) == "SPOKEN: Привет"
     assert calls["say"] == ("Привет", "Irina", 1)
-    assert server.voice_listen(10) == "USER_SAID: да, нарисуй"
-    assert listen_calls[0] == (10.0, None)
-    assert server.voice_ask("Нарисовать цветок?") == "USER_SAID: да, нарисуй"
-    assert listen_calls[1][0] == 20.0
-    assert listen_calls[1][1] is not None
+    out = server.voice_listen(10)
+    assert out.startswith("USER_SAID: да, нарисуй\nTIMING: age_seconds=")
+    assert "said_at=" in out
+    assert listen_calls[0][0] == 10.0 and listen_calls[0][1] is not None
+    out = server.voice_ask("Нарисовать цветок?")
+    assert out.startswith("USER_SAID: да, нарисуй\nTIMING: age_seconds=")
+    assert listen_calls[1][0] == 20.0 and listen_calls[1][1] is not None
+
+
+def test_server_voice_listen_fresh_only_vs_include_queued(server_env, monkeypatch):
+    server, _ = server_env
+    now = time.time()
+    seen = []
+
+    def fake_listen_message(timeout_seconds=20.0, stop_check=None, min_created_at=None):
+        seen.append(min_created_at)
+        if min_created_at is None:
+            return {"text": "старое", "created_at": now - 30.0, "duration": 1.0}
+        return {"text": "новое", "created_at": now, "duration": 0.5}
+
+    monkeypatch.setattr(server.voice_io, "listen_message", fake_listen_message)
+    fresh = server.voice_listen(5)
+    assert fresh.startswith("USER_SAID: новое\nTIMING: age_seconds=")
+    assert seen[0] is not None
+    queued = server.voice_listen(5, include_queued=True)
+    assert queued.startswith("USER_SAID: старое\nTIMING: age_seconds=")
+    assert seen[1] is None
+    age_text = queued.split("age_seconds=", 1)[1].split(",", 1)[0]
+    assert float(age_text) >= 29.0
 
 
 def test_server_voice_inbox_tool(server_env, monkeypatch):
@@ -664,6 +689,8 @@ def test_server_voice_inbox_tool(server_env, monkeypatch):
     data = json.loads(server.voice_inbox(timeout_seconds=0, consume=False))
     assert [m["text"] for m in data["messages"]] == ["первое", "второе"]
     assert data["messages"][0]["age_seconds"] >= 2.4
+    assert data["messages"][0]["said_at"] != "unknown"
+    assert data["messages"][1]["said_at"] != "unknown"
     assert data["microphone_muted"] is False
     assert captured == {"timeout_seconds": 0.0, "consume": False}
     killswitch.MIC_STATE.set_muted(True)
@@ -678,14 +705,15 @@ def test_server_voice_ask_returns_interrupting_speech(server_env, monkeypatch):
 
     calls = []
 
-    def fake_listen(timeout_seconds=20.0, stop_check=None, min_created_at=None):
+    def fake_listen_message(timeout_seconds=20.0, stop_check=None, min_created_at=None):
         calls.append((timeout_seconds, min_created_at))
-        return "подожди, я не то спросил"
+        return {"text": "подожди, я не то спросил", "created_at": time.time(),
+                "duration": 1.0}
 
     monkeypatch.setattr(server.voice_io, "speak", interrupted)
-    monkeypatch.setattr(server.voice_io, "listen", fake_listen)
+    monkeypatch.setattr(server.voice_io, "listen_message", fake_listen_message)
     out = server.voice_ask("Вопрос?", timeout_seconds=10)
-    assert out == "USER_SAID: подожди, я не то спросил"
+    assert out.startswith("USER_SAID: подожди, я не то спросил\nTIMING: age_seconds=")
     assert calls and calls[0][0] == 10.0 and calls[0][1] is not None
 
 
@@ -709,7 +737,8 @@ def test_server_voice_ask_manual_stop_does_not_wait(server_env, monkeypatch):
 
     listened = []
     monkeypatch.setattr(server.voice_io, "speak", interrupted)
-    monkeypatch.setattr(server.voice_io, "listen", lambda *a, **k: listened.append(1) or "x")
+    monkeypatch.setattr(server.voice_io, "listen_message",
+                        lambda *a, **k: listened.append(1) or {"text": "x", "created_at": time.time()})
     out = server.voice_ask("Вопрос?")
     assert out.startswith("VOICE_INTERRUPTED:")
     assert listened == []
@@ -726,7 +755,8 @@ def test_server_voice_tool_outcomes(server_env, monkeypatch):
     assert out.startswith("VOICE_ABORTED: paused by user")
     assert "Stop and wait" in out
     listed = []
-    monkeypatch.setattr(server.voice_io, "listen", lambda *a, **k: listed.append(1) or "no")
+    monkeypatch.setattr(server.voice_io, "listen_message",
+                        lambda *a, **k: listed.append(1) or {"text": "no", "created_at": time.time()})
     out = server.voice_ask("Вопрос?")
     assert out.startswith("VOICE_ABORTED: paused by user")
     assert listed == []
@@ -734,7 +764,7 @@ def test_server_voice_tool_outcomes(server_env, monkeypatch):
     def no_speech(*a, **k):
         raise voice.NoSpeech()
 
-    monkeypatch.setattr(server.voice_io, "listen", no_speech)
+    monkeypatch.setattr(server.voice_io, "listen_message", no_speech)
     monkeypatch.setattr(server.voice_io, "speak", lambda *a, **k: None)
     assert server.voice_listen().startswith("NO_SPEECH:")
     assert server.voice_ask("Вопрос?").startswith("NO_SPEECH:")
@@ -742,7 +772,7 @@ def test_server_voice_tool_outcomes(server_env, monkeypatch):
     def broken(*a, **k):
         raise voice.VoiceError("Hex is not installed")
 
-    monkeypatch.setattr(server.voice_io, "listen", broken)
+    monkeypatch.setattr(server.voice_io, "listen_message", broken)
     assert server.voice_listen() == "error: Hex is not installed"
     monkeypatch.setattr(server.voice_io, "speak", broken)
     assert server.voice_say("Привет") == "error: Hex is not installed"

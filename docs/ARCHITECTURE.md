@@ -7,8 +7,11 @@
   template matching in a short-lived subprocess (`find_on_screen`). All tools
   except read-only `control_status` and `voice_status` are wrapped by `_guard`:
   paused check, HUD-visible gate, fail-safe corner check, error normalization
-  and activity heartbeat. `voice_inbox` returns queued background transcripts;
-  `voice_listen`/`voice_ask` consume the shared inbox.
+  and activity heartbeat. `voice_inbox` returns queued background transcripts
+  with age/timestamp; `voice_listen` waits only for new speech after the call
+  by default (`include_queued=True` consumes the oldest queued item);
+  `voice_listen`/`voice_ask` append `TIMING: age_seconds=..., said_at=...` to
+  `USER_SAID`, so agents can reject stale queued speech as a fresh reply.
 - `bginput.py` — background routes: UI Automation patterns, posted window
   messages, and a `borrow` fallback that temporarily uses the real input and
   restores the user's cursor/focus.
@@ -114,11 +117,14 @@ workspace's active recording untouched.
    `Local\WinFrameVoiceAudio`; while it is held, the listener switches to
    barge-in monitoring and ~2 s of user speech (or the HUD stop button /
    `Ctrl+Alt+S`) stops playback; the interrupting utterance is queued.
-   Transcribed utterances queue in `voice-inbox.json` (newest 20);
-   `voice_listen`/`voice_ask` read the queue and MCP is pull-based, so speech
-   is handled when the agent calls `voice_inbox`/`voice_listen` (MCP cannot
-   interrupt the model mid-turn for text generation, only stop its TTS).
-   No audio or transcript leaves the PC.
+   Transcribed utterances queue in `voice-inbox.json` (newest 20, each with
+   `created_at`; `voice_inbox` reports `age_seconds`/`said_at` and
+   `USER_SAID` includes `TIMING: age_seconds=..., said_at=...`). `voice_listen`
+   defaults to speech captured after the call, so stale queue entries are not
+   returned as fresh replies; `voice_ask` waits only for speech after its
+   question. MCP is pull-based, so speech is handled when the agent calls
+   `voice_inbox`/`voice_listen` (MCP cannot interrupt the model mid-turn for
+   text generation, only stop its TTS). No audio or transcript leaves the PC.
 8. Microphone mute (`Ctrl+Alt+M` / HUD button) is independent of pause/close:
    it closes the microphone within one ~50 ms block and stops the listener, but
    speech captured before the mute is still transcribed and queued (the worker

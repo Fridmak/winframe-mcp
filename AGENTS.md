@@ -27,7 +27,10 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   enabled; call `voice_inbox` at the start of a voice turn, between long task
   steps, and before finishing, and handle queued messages before continuing.
   Keep spoken turns short, ask one question per `voice_ask`, never speak
-  secrets, and stop on `VOICE_ABORTED`.
+  secrets, and stop on `VOICE_ABORTED`. Check `age_seconds`/`said_at` in
+  `voice_inbox` and in every `USER_SAID` result: old queued speech is not a
+  fresh answer, and `voice_listen` by default ignores older queued items (use
+  `include_queued=True` only when intentionally reading the queue).
   Barge-in stops TTS after ~2 s of user speech or via HUD «Прервать речь» /
   `Ctrl+Alt+S`: `voice_ask` returns the interrupting speech; `VOICE_INTERRUPTED`
   from `voice_say` means read it with `voice_inbox`/`voice_listen`.

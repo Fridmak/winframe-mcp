@@ -41,9 +41,13 @@ Two local MCP servers:
   utterances with trailing-silence detection, transcribes them through the
   installed Hex app (`hex transcribe`) and queues them in `voice-inbox.json`
   (newest 20), even while the agent is busy. `voice_inbox` returns queued
-  transcripts; `voice_listen` waits for and consumes the next queued or live
-  utterance; `voice_ask` speaks a question then waits for a fresh reply;
-  `voice_say` speaks through Windows SAPI; `voice_status` reports
+  transcripts with `age_seconds` and `said_at`; `voice_listen` waits for and
+  consumes NEW speech captured after the call (older queued items stay for
+  `voice_inbox`; `include_queued=True` returns the oldest queued item);
+  `voice_ask` speaks a question then waits for a fresh reply; every
+  `USER_SAID` result includes `TIMING: age_seconds=..., said_at=...` so stale
+  queued speech is not mistaken for a fresh answer; `voice_say` speaks through
+  Windows SAPI; `voice_status` reports
   Hex/model/microphone/daemon/inbox readiness (read-only, works while paused).
   Audio stays on the PC and temporary WAVs are deleted. Pause, close, hidden
   HUD or microphone mute stops capture immediately; the HUD shows `Слушаю…` /
@@ -105,7 +109,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (137 tests).
+4. runs the test suite (138 tests).
 
 ## Requirements
 

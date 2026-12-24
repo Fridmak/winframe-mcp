@@ -29,8 +29,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
   Пока микрофон включён, управление активно и видна плашка, один фоновый
   слушатель непрерывно записывает фразы по тишине, распознаёт их через Hex
   (`hex transcribe`) и складывает в `voice-inbox.json` (последние 20), даже
-  когда агент занят. `voice_inbox` забирает очередь, `voice_listen` ждёт и
-  берёт следующую фразу, `voice_ask` говорит и ждёт свежий ответ, `voice_say`
+  когда агент занят. `voice_inbox` забирает очередь и отдаёт `age_seconds` и
+  `said_at`; `voice_listen` по умолчанию ждёт и берёт только новую фразу после
+  вызова (старая очередь остаётся для `voice_inbox`; `include_queued=True` берёт
+  самый старый элемент), `voice_ask` говорит и ждёт свежий ответ; в каждом
+  `USER_SAID` есть `TIMING: age_seconds=..., said_at=...`, чтобы старое
+  сообщение из очереди не принять за свежий ответ. `voice_say`
   озвучивает текст через Windows SAPI, `voice_status` показывает готовность
   Hex/модели/микрофона/слушателя/очереди (только чтение, работает и на паузе).
   Звук не покидает ПК, временный WAV удаляется; при паузе, закрытии доступа,
@@ -75,7 +79,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 Скрипт создаёт `.venv`, ставит зависимости, ставит и патчит `windows-mcp==0.9.1`,
 прописывает оба сервера в `~/.config/opencode/opencode.json` (с бэкапом
-`.bak-mcp-install`), запускает тесты (137).
+`.bak-mcp-install`), запускает тесты (138).
 
 Файлы состояния лежат в `%LOCALAPPDATA%\winframe`: `control-state.json`,
 `hud.json`, `activity.json`, `hud-pos.json`, временные `voice.json` и

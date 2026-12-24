@@ -1264,8 +1264,8 @@ def _record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
 
 
 def _wait_for_message(timeout_seconds: float, stop_check=None,
-                      min_created_at: float | None = None) -> str | None:
-    """Wait for and consume one inbox message, or return None at the deadline.
+                      min_created_at: float | None = None) -> dict | None:
+    """Wait for and consume one inbox message dict, or return None at the deadline.
 
     Messages already queued are returned even while microphone input is muted.
     If muted with an empty queue, waits up to MUTED_FLUSH_GRACE_SECONDS for
@@ -1281,7 +1281,7 @@ def _wait_for_message(timeout_seconds: float, stop_check=None,
         messages = _inbox_pop(consume=True, all_messages=False,
                               min_created_at=min_created_at)
         if messages:
-            return messages[0]["text"]
+            return messages[0]
         now = time.monotonic()
         if killswitch.MIC_STATE.is_muted():
             if muted_deadline is None:
@@ -1295,20 +1295,21 @@ def _wait_for_message(timeout_seconds: float, stop_check=None,
         time.sleep(0.05)
 
 
-def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=None,
-           min_created_at: float | None = None) -> str:
-    """Return the next user utterance captured by the always-on background listener.
+def listen_message(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=None,
+                   min_created_at: float | None = None) -> dict:
+    """Return the next captured utterance message dict from the background listener.
 
     timeout_seconds is the total wait when no queued utterance is available
     (3..120, default 20). The background listener captures speech only while
     control is active, the HUD is visible and the microphone is enabled, and
-    queues each locally transcribed utterance; an already queued utterance is
+    queues each locally transcribed utterance. An already queued utterance is
     returned immediately and consumed, even if the microphone has since been
-    muted. min_created_at ignores older queued messages (used by voice_ask to
-    wait for a fresh reply). Raises NoSpeech on timeout, VoiceAborted if
-    stop_check reports pause/close/HUD loss, MicMuted when muted with no queued
-    or just-captured speech after a short flush grace, and VoiceError on invalid
-    input.
+    muted. min_created_at ignores older queued messages (voice_ask and
+    voice_listen use it to wait for fresh speech). The returned dict contains
+    text, created_at, duration and id. Raises NoSpeech on timeout, VoiceAborted
+    if stop_check reports pause/close/HUD loss, MicMuted when muted with no
+    queued or just-captured speech after a short flush grace, and VoiceError on
+    invalid input.
     """
     try:
         timeout = float(timeout_seconds)
@@ -1321,10 +1322,16 @@ def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=None,
     if reason:
         raise VoiceAborted(reason)
     ensure_daemon()
-    text = _wait_for_message(timeout, stop_check, min_created_at)
-    if text is None:
+    message = _wait_for_message(timeout, stop_check, min_created_at)
+    if message is None:
         raise NoSpeech()
-    return text
+    return message
+
+
+def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS, stop_check=None,
+           min_created_at: float | None = None) -> str:
+    """Return only the transcript text from listen_message (compatibility helper)."""
+    return str(listen_message(timeout_seconds, stop_check, min_created_at).get("text", ""))
 
 
 def status() -> dict:
