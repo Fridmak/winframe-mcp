@@ -3,6 +3,7 @@ toggled by the user with Ctrl+Alt+K or by clicking the tray icon. Ctrl+Alt+Q
 closes control access: it latches paused+closed, hides the HUD/glow, and keeps
 the MCP server connected so agents can still call it (and get a clear refusal)
 until the user reopens access with Ctrl+Alt+K or the tray icon.
+Ctrl+Alt+M toggles microphone input independently, without pausing control.
 
 The state lives in a small JSON file so it survives restarts and is seen by all
 agent sessions. One server instance owns the hotkeys and tray icon; the others
@@ -81,6 +82,59 @@ class ControlState:
 
 
 STATE = ControlState()
+MIC_STATE_PATH = STATE_DIR / "voice-mute.json"
+
+
+class MicState:
+    """Persistent microphone-input mute flag shared by servers and the HUD.
+
+    A missing file means the microphone is enabled. An unreadable or corrupt
+    file fails safe to muted so an agent cannot capture audio by accident.
+    Ctrl+Alt+M and the HUD microphone button toggle it without pausing control.
+    """
+
+    def __init__(self, path: Path = MIC_STATE_PATH):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._cache: tuple[float, bool] | None = None
+
+    def _read(self) -> bool:
+        try:
+            mtime = self.path.stat().st_mtime
+        except FileNotFoundError:
+            return False
+        if self._cache and self._cache[0] == mtime:
+            return self._cache[1]
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            muted = bool(data["muted"])
+        except (OSError, ValueError, KeyError, TypeError):
+            muted = True
+        self._cache = (mtime, muted)
+        return muted
+
+    def is_muted(self) -> bool:
+        """Return True when microphone input is muted by the user."""
+        return self._read()
+
+    def set_muted(self, muted: bool) -> None:
+        """Persist the microphone mute flag as either muted or enabled."""
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"muted": bool(muted), "changed_at": time.time()}),
+                           encoding="utf-8")
+            os.replace(tmp, self.path)
+            self._cache = None
+
+    def toggle(self) -> bool:
+        """Flip the microphone mute flag and return the new muted state."""
+        new = not self._read()
+        self.set_muted(new)
+        return new
+
+
+MIC_STATE = MicState()
 
 
 def clear_runtime_files() -> None:
@@ -97,6 +151,7 @@ def clear_runtime_files() -> None:
 OWNER = threading.Event()  # set while this process owns the hotkeys and the tray icon
 HOTKEY_ID = 0xC1A0
 CLOSE_HOTKEY_ID = 0xC1A1
+MIC_HOTKEY_ID = 0xC1A2
 TRAY_MSG_OFFSET = 20
 RETRY_MS = 5000
 POLL_MS = 700
@@ -185,10 +240,14 @@ def _controller_loop(state: ControlState, on_change) -> None:
             except Exception:
                 pass
 
+    def toggle_mic():
+        MIC_STATE.toggle()
+
     def try_own():
         registered = []
         try:
-            for hid, vk in ((HOTKEY_ID, ord("K")), (CLOSE_HOTKEY_ID, ord("Q"))):
+            for hid, vk in ((HOTKEY_ID, ord("K")), (CLOSE_HOTKEY_ID, ord("Q")),
+                            (MIC_HOTKEY_ID, ord("M"))):
                 win32gui.RegisterHotKey(ctx["hwnd"], hid, mods, vk)
                 registered.append(hid)
         except win32gui.error:
@@ -214,6 +273,8 @@ def _controller_loop(state: ControlState, on_change) -> None:
                 toggle()
             elif wparam == CLOSE_HOTKEY_ID:
                 close_access()
+            elif wparam == MIC_HOTKEY_ID:
+                toggle_mic()
         elif msg == tray_msg and lparam in (win32con.WM_LBUTTONUP, win32con.WM_LBUTTONDBLCLK):
             toggle()
         elif msg == win32con.WM_TIMER:

@@ -22,6 +22,8 @@ def voice_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice, "TMP_DIR", tmp_path / "voice-tmp")
     monkeypatch.setattr(voice, "_AUDIO_MUTEX_NAME",
                         f"Local\\WinFrameVoiceTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(killswitch, "MIC_STATE",
+                        killswitch.MicState(tmp_path / "voice-mute.json"))
     return tmp_path
 
 
@@ -230,6 +232,32 @@ def test_listen_validation(voice_env, monkeypatch):
             voice.listen(**kwargs)
 
 
+def test_listen_refuses_when_microphone_muted(voice_env, monkeypatch):
+    killswitch.MIC_STATE.set_muted(True)
+    monkeypatch.setattr(voice, "_sd", lambda: pytest.fail("must not open audio"))
+    with pytest.raises(voice.MicMuted):
+        voice.listen(timeout_seconds=3, silence_seconds=0.4)
+    assert not voice.VOICE_STATE_PATH.exists()
+
+
+def test_muting_mid_recording_aborts_and_releases_mic(voice_env, monkeypatch):
+    fake = FakeSD([])
+    monkeypatch.setattr(voice, "_sd", lambda: fake)
+    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: "never")
+
+    def mute_after_three_blocks():
+        if fake.reads >= 3:
+            killswitch.MIC_STATE.set_muted(True)
+        return None
+
+    with pytest.raises(voice.MicMuted):
+        voice.listen(timeout_seconds=3, silence_seconds=0.4,
+                     stop_check=mute_after_three_blocks)
+    assert fake.streams[0].closed
+    assert not voice.VOICE_STATE_PATH.exists()
+    assert list(voice.TMP_DIR.glob("*.wav")) == []
+
+
 def test_transcribe_builds_hex_command(monkeypatch):
     monkeypatch.setattr(voice, "_find_hex", lambda: r"C:\hex\hex.com")
     captured = {}
@@ -301,8 +329,11 @@ def test_status_snapshot(voice_env, monkeypatch):
     assert data["microphone"]["name"] == "Fake Mic"
     assert data["output"]["name"] == "Fake Speaker"
     assert data["audio_busy"] is False
+    assert data["microphone_muted"] is False
     assert data["model"] and data["language"]
     assert data["input_error"] is None and data["output_error"] is None
+    killswitch.MIC_STATE.set_muted(True)
+    assert voice.status()["microphone_muted"] is True
 
 
 # -------------------------------------------------------------------- HUD line
@@ -320,13 +351,19 @@ def test_voice_hud_line_modes_and_staleness():
 
 
 def test_hud_render_grows_for_voice_line():
-    _, _, base_h = overlay._render_hud_image("AI", "Блокнот", [], 0, 0, False, None, None)
+    _, base_buttons, base_h = overlay._render_hud_image("AI", "Блокнот", [], 0, 0,
+                                                        False, None, None)
+    assert [b[4] for b in base_buttons] == ["pause", "close", "mic"]
     _, _, voice_h = overlay._render_hud_image("AI", "Блокнот", [], 0, 0, False, None, None,
                                               "Слушаю ответ…")
     assert voice_h == base_h + 16
     _, _, paused_h = overlay._render_hud_image("AI", "Блокнот", [], 0, 0, True, None, None,
                                                "Слушаю ответ…")
     assert paused_h == base_h
+    _, muted_buttons, muted_h = overlay._render_hud_image(
+        "AI", "Блокнот", [], 0, 0, False, None, None, "", True)
+    assert [b[4] for b in muted_buttons] == ["pause", "close", "mic"]
+    assert muted_h == base_h
 
 
 # --------------------------------------------------------------- server tools
@@ -345,6 +382,8 @@ def server_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice, "TMP_DIR", tmp_path / "voice-tmp")
     monkeypatch.setattr(voice, "_AUDIO_MUTEX_NAME",
                         f"Local\\WinFrameVoiceToolTest-{os.getpid()}-{tmp_path.name}")
+    monkeypatch.setattr(killswitch, "MIC_STATE",
+                        killswitch.MicState(tmp_path / "voice-mute.json"))
     return server, state
 
 
@@ -442,13 +481,62 @@ def test_voice_status_tool_works_while_paused(server_env, monkeypatch):
     assert data["model"] == "gigaam_v3"
     assert data["control_paused"] is True
     assert data["access_closed"] is False
+    assert data["microphone_muted"] is False
     assert data["hud_visible"] is True
+    killswitch.MIC_STATE.set_muted(True)
+    assert json.loads(server.voice_status())["microphone_muted"] is True
+    status = json.loads(server.control_status())
+    assert status["microphone_muted"] is True
+
+
+def test_server_microphone_mute_is_separate_from_pause(server_env, monkeypatch):
+    server, _ = server_env
+    killswitch.MIC_STATE.set_muted(True)
+    spoken = []
+    monkeypatch.setattr(server.voice_io, "speak",
+                        lambda text, **k: spoken.append(text))
+    monkeypatch.setattr(voice, "_sd", lambda: pytest.fail("must not open audio"))
+    assert server.voice_say("Привет") == "SPOKEN: Привет"
+    assert spoken == ["Привет"]
+    out = server.voice_listen()
+    assert out.startswith("MIC_MUTED:")
+    assert "Ctrl+Alt+M" in out
+    out = server.voice_ask("Вопрос?")
+    assert out.startswith("MIC_MUTED:")
+    assert spoken == ["Привет"]  # voice_ask does not speak when the mic is muted
+    killswitch.MIC_STATE.set_muted(False)
+
+
+def test_mic_state_persists_toggles_and_fails_safe(tmp_path):
+    path = tmp_path / "voice-mute.json"
+    state = killswitch.MicState(path)
+    assert state.is_muted() is False
+    assert state.toggle() is True
+    assert killswitch.MicState(path).is_muted() is True
+    state.set_muted(False)
+    assert killswitch.MicState(path).is_muted() is False
+    path.write_text("{broken", encoding="utf-8")
+    stamp = time.time() + 5
+    os.utime(path, (stamp, stamp))
+    assert killswitch.MicState(path).is_muted() is True
+
+
+def test_overlay_mic_button_toggles_mic_state(voice_env):
+    fake = types.SimpleNamespace(_mic_state=killswitch.MIC_STATE, _hud_dirty=False)
+    overlay.ClaudeCursor._do_action(fake, "mic")
+    assert fake._hud_dirty is True
+    assert killswitch.MIC_STATE.is_muted() is True
+    fake._hud_dirty = False
+    overlay.ClaudeCursor._do_action(fake, "mic")
+    assert killswitch.MIC_STATE.is_muted() is False
+    assert fake._hud_dirty is True
 
 
 def test_close_runtime_files_clears_voice_marker(tmp_path, monkeypatch):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
-    for name in ("hud.json", "activity.json", "voice.json", "unrelated.txt"):
+    for name in ("hud.json", "activity.json", "voice.json", "unrelated.txt",
+                 "voice-mute.json"):
         (state_dir / name).write_text("{}", encoding="utf-8")
     monkeypatch.setattr(killswitch, "STATE_DIR", state_dir)
     killswitch.clear_runtime_files()
@@ -456,3 +544,4 @@ def test_close_runtime_files_clears_voice_marker(tmp_path, monkeypatch):
     assert not (state_dir / "activity.json").exists()
     assert not (state_dir / "voice.json").exists()
     assert (state_dir / "unrelated.txt").exists()
+    assert (state_dir / "voice-mute.json").exists()

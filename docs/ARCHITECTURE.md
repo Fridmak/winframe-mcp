@@ -16,18 +16,20 @@
   `AttachThreadInput`/`SwitchToThisWindow`). Replaces PyAutoGUI.
 - `overlay.py` — Win32 layered windows rendered with Pillow (3–4x
   supersampling): per-monitor edge glow, compact task/status HUD with
-  Pause/Resume and Close-access buttons, virtual `AI` cursor. Always visible
-  while the server runs; excluded from screen capture.
+  Pause/Resume, Close-access and microphone mute/unmute buttons, virtual `AI`
+  cursor. Always visible while the server runs; excluded from screen capture.
 - `killswitch.py` — shared `control-state.json` (`paused`, `closed`),
-  `Ctrl+Alt+K` toggle/reopen, `Ctrl+Alt+Q` close, tray icon; the process stays
-  connected when access is closed.
+  `Ctrl+Alt+K` toggle/reopen, `Ctrl+Alt+Q` close, `Ctrl+Alt+M` microphone mute
+  toggle, `MicState` (`voice-mute.json`, missing = unmuted, corrupt = muted),
+  tray icon; the process stays connected when access is closed.
 - `voice.py` — local voice I/O: `speak` runs Windows SAPI in a short-lived
   helper process (`voice.py --tts-worker`); `listen` records 16 kHz mono audio
   with trailing-silence detection, transcribes through `hex transcribe` using
   the installed Hex model, writes a transient `voice.json` marker for the HUD
   and deletes its temporary WAV. A named mutex `Local\WinFrameVoiceAudio`
   serializes audio across all server processes; `stop_check` aborts TTS or
-  microphone capture on pause/close/hidden HUD.
+  microphone capture on pause/close/hidden HUD, while `MicState` aborts only
+  listening (`MicMuted`) when the user mutes the microphone and never blocks TTS.
 - `safety.py`, `resources.py`, `routing.py` — download/install command filter,
   process-kill safety, launch resource limits, message routing tables.
 - `install/` — installer helper scripts and pinned Windows-MCP 0.9.1 patches.
@@ -46,6 +48,9 @@
   `transcribing`) read by the HUD; removed on finish/abort/close, cleared at
   startup only when the audio lock is free (so another workspace's active voice
   marker survives), and markers older than 180 s are ignored.
+- `voice-mute.json` — persistent user microphone mute flag (`{muted, changed_at}`,
+  missing = unmuted, corrupt = muted fail-safe); toggled only by the user via
+  `Ctrl+Alt+M` or the HUD microphone button and preserved across pauses/restarts.
 - `voice-tmp/` — short-lived WAV recordings; each file is deleted in `finally`
   and leftovers older than 1 h are removed at server startup.
 - `tray-active.ico`, `tray-paused.ico`.
@@ -82,3 +87,6 @@ workspace's active recording untouched.
    pause/close/hidden HUD aborts playback and closes the microphone within one
    ~50 ms audio block. The cross-process audio mutex allows one utterance or
    recording at a time, and no audio or transcript leaves the machine.
+   Microphone mute (`Ctrl+Alt+M` / HUD button) is independent of pause/close:
+   it aborts recording with `MIC_MUTED` and blocks `voice_listen`/`voice_ask`,
+   while desktop tools and `voice_say` remain available; agents cannot unmute.

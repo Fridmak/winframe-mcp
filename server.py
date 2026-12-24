@@ -268,6 +268,12 @@ VOICE (optional local speech):
     same HUD-visible, unpaused, access-open gate as every other tool. If the user
     says to stop talking (for example "стоп", "хватит", "тихо"), acknowledge
     briefly and stop using voice.
+  * The user can mute ONLY the microphone with the HUD microphone button or
+    Ctrl+Alt+M without pausing control. That mute is controlled only by the
+    user: never try to unmute it yourself. While muted, voice_say still works,
+    but voice_listen/voice_ask return `MIC_MUTED: ...`; do not retry listening,
+    continue working (or use voice_say for a brief update) and wait for the user
+    to unmute.
 """
 
 mcp = MCPServer("winframe", instructions=INSTRUCTIONS, version="1.0.0")
@@ -1437,6 +1443,7 @@ def control_status() -> str:
         "hud_visible": _hud_visible(),
         "claude_cursor_overlay": _overlay_window_matches("WinFrameHud", visible_only=False),
         "overlay_hidden_from_screenshots": _overlay_window_matches("WinFrameHud", visible_only=False),
+        "microphone_muted": killswitch.MIC_STATE.is_muted(),
         "voice_activity": voice_io.read_state(),
     }, indent=1)
 
@@ -1444,6 +1451,12 @@ def control_status() -> str:
 def _voice_call(action: str, fn) -> str:
     try:
         return fn()
+    except voice_io.MicMuted:
+        _audit("VOICE_MIC_MUTED", action=action)
+        return ("MIC_MUTED: the user muted microphone input (HUD microphone button or "
+                "Ctrl+Alt+M). Do not listen or ask spoken questions; continue without "
+                "listening, use voice_say if speech is still appropriate, or wait for "
+                "the user to unmute.")
     except voice_io.VoiceAborted as exc:
         _audit("VOICE_ABORTED", action=action, reason=exc.reason)
         return (f"VOICE_ABORTED: {exc.reason}. Audio stopped and microphone released. "
@@ -1489,7 +1502,8 @@ def voice_say(text: str, voice: str = "", rate: int = 0) -> str:
     faster).
     Returns "SPOKEN: <preview>", "VOICE_ABORTED: ..." if the user pauses/closes
     access or hides the HUD during playback, or "error: ...". Audio stays local and
-    does not change focus or clipboard. Prefer voice_ask for spoken questions."""
+    does not change focus or clipboard. Works even while microphone input is muted.
+    Prefer voice_ask for spoken questions."""
     return _voice_call("say", lambda: _voice_say_impl(text, voice, rate))
 
 
@@ -1505,8 +1519,10 @@ def voice_listen(timeout_seconds: float = 20.0, silence_seconds: float = 1.2,
     WINFRAME_VOICE_LANGUAGE/WINFRAME_VOICE_MODEL (fallback ru / gigaam_v3).
     Returns "USER_SAID: <transcript>", "NO_SPEECH: ..." when no speech is heard,
     "VOICE_ABORTED: ..." if the user pauses/closes access or hides the HUD (the
-    microphone is closed immediately), or "error: ...". Audio is transcribed by the
-    local Hex app and the temporary WAV is deleted; nothing is kept or uploaded."""
+    microphone is closed immediately), "MIC_MUTED: ..." when the user muted the
+    microphone (HUD button / Ctrl+Alt+M) without pausing, or "error: ...". Audio
+    is transcribed by the local Hex app and the temporary WAV is deleted; nothing
+    is kept or uploaded."""
     return _voice_call("listen", lambda: _voice_listen_impl(
         timeout_seconds, silence_seconds, language, model))
 
@@ -1522,9 +1538,13 @@ def voice_ask(text: str, timeout_seconds: float = 20.0, silence_seconds: float =
     passed to SAPI; timeout_seconds/silence_seconds/language/model are passed to
     listening (same ranges and defaults as voice_listen).
     Returns the same outcomes as voice_listen ("USER_SAID: ...", "NO_SPEECH: ...",
-    "VOICE_ABORTED: ...", "error: ..."); if VOICE_ABORTED occurs before listening,
-    the microphone is never opened. Keep spoken replies short and conversational."""
+    "VOICE_ABORTED: ...", "MIC_MUTED: ...", "error: ..."); if the microphone is
+    muted before the call, nothing is spoken and voice_ask returns "MIC_MUTED: ...".
+    If VOICE_ABORTED occurs before listening, the microphone is never opened. Keep
+    spoken replies short and conversational."""
     def run() -> str:
+        if killswitch.MIC_STATE.is_muted():
+            raise voice_io.MicMuted()
         _voice_say_impl(text, voice, rate)
         stop = _voice_stop_reason()
         if stop:
@@ -1548,6 +1568,7 @@ def voice_status() -> str:
     data = voice_io.status()
     data["control_paused"] = killswitch.STATE.is_paused()
     data["access_closed"] = killswitch.STATE.is_closed()
+    data["microphone_muted"] = killswitch.MIC_STATE.is_muted()
     data["hud_visible"] = _hud_visible()
     return json.dumps(data, ensure_ascii=False, indent=1)
 
@@ -1694,7 +1715,8 @@ if __name__ == "__main__":
                 pass
         # Interrupted atomic writes from a killed process are junk; drop them too.
         for name in ("hud.tmp", "activity.tmp", "hud-pos.tmp", "control-state.tmp",
-                     "hud.json.tmp", "activity.json.tmp", "hud-pos.json.tmp"):
+                     "voice-mute.tmp", "hud.json.tmp", "activity.json.tmp",
+                     "hud-pos.json.tmp"):
             try:
                 (killswitch.STATE_DIR / name).unlink()
             except FileNotFoundError:

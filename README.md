@@ -45,6 +45,9 @@ Two local MCP servers:
   one voice action may use the audio devices across all WinFrame sessions.
   Microphone capture and speech stop immediately when access is paused, closed
   or the HUD disappears, and the HUD shows `Слушаю ответ…` / `Говорю: …`.
+  A separate HUD button and `Ctrl+Alt+M` toggle **only** microphone input: when
+  muted, `voice_listen` and `voice_ask` return `MIC_MUTED: ...` while desktop
+  control and `voice_say` keep working; the user alone controls the mute.
 - **`winframe_system`** (8 system tools, patched Windows-MCP 0.9.1): `PowerShell`,
   `FileSystem`, `Registry`, `Process`, `Clipboard`, `Notification`, `Scrape`,
   `ControlStatus`. Built-in Windows-MCP desktop control and GUI tools are
@@ -54,6 +57,10 @@ Safety / control model:
 
 - `Ctrl+Alt+K` or the HUD button: pause/resume. While paused both MCP servers
   refuse tool calls.
+- `Ctrl+Alt+M` or the HUD «Выключить микрофон» button: mute/unmute microphone
+  input only. Control stays active and `voice_say` still speaks; `voice_listen`
+  and `voice_ask` refuse with `MIC_MUTED` until the user unmutes. The choice
+  persists across pauses/restarts (`voice-mute.json`); only the user can toggle it.
 - `Ctrl+Alt+Q` or «Закрыть доступ»: latch closed+paused, clear tasks and hide
   the HUD/glow, but **keep the server connected**. Both MCP servers refuse tools
   while closed. The next tool call from an agent shows the user a topmost Yes/No
@@ -84,7 +91,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (110 tests).
+4. runs the test suite (115 tests).
 
 ## Requirements
 
@@ -110,8 +117,9 @@ them, so rerun the patch script after upgrading (version is pinned to 0.9.1).
 State files live in `%LOCALAPPDATA%\winframe`:
 `control-state.json`, `hud.json`, `activity.json`, `hud-pos.json`, transient
 `voice.json` and `voice-tmp/` (temporary WAVs are deleted after each call and
-stale recordings older than 1 h are cleaned at server startup), plus tray icons. `actions.log`
-in the repo directory is rotated automatically.
+stale recordings older than 1 h are cleaned at server startup), persistent
+`voice-mute.json` (user microphone mute), plus tray icons. `actions.log` in the
+repo directory is rotated automatically.
 
 ## Limitations
 
@@ -128,7 +136,9 @@ in the repo directory is rotated automatically.
   uses installed Windows SAPI voices (Russian Irina when present). Speaker
   playback can echo into a microphone, so headphones give the best results.
   Voice tools require active control with a visible HUD and work turn-by-turn
-  (`voice_ask` / `voice_listen`); there is no always-on wake word.
+  (`voice_ask` / `voice_listen`); there is no always-on wake word. Microphone
+  mute (`Ctrl+Alt+M` / HUD button) persists until toggled and does not pause
+  desktop control or `voice_say`.
 
 ## Development
 

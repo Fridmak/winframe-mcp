@@ -97,6 +97,16 @@ BTN_CLOSE = {
     "hover": ((40, 26, 38, 255), (122, 59, 71, 255), (251, 213, 217, 255)),
     "pressed": ((18, 14, 26, 255), (58, 32, 41, 255), (233, 160, 168, 255)),
 }
+BTN_MIC_ON = {
+    "normal": ((16, 42, 46, 255), (32, 100, 96, 255), (134, 239, 172, 255)),
+    "hover": ((22, 58, 62, 255), (52, 140, 130, 255), (190, 247, 214, 255)),
+    "pressed": ((12, 34, 38, 255), (24, 80, 78, 255), (110, 231, 183, 255)),
+}
+BTN_MIC_MUTED = {
+    "normal": ((44, 30, 28, 255), (120, 72, 56, 255), (253, 200, 150, 255)),
+    "hover": ((58, 38, 32, 255), (158, 92, 68, 255), (254, 215, 170, 255)),
+    "pressed": ((34, 22, 20, 255), (96, 56, 44, 255), (245, 180, 130, 255)),
+}
 
 FONT_DIR = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 _FONT_CACHE: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
@@ -142,7 +152,8 @@ def _polyline(draw: ImageDraw.ImageDraw, pts, fill, width: int) -> None:
 
 def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
                       extra: int, paused: bool, hover: str | None,
-                      press: str | None, voice_line: str = ""):
+                      press: str | None, voice_line: str = "",
+                      mic_muted: bool = False):
     """Render the HUD window image (card + soft shadow) at supersampled quality.
 
     Returns (window_rgba_image, buttons, card_height). Button rectangles are in
@@ -174,6 +185,8 @@ def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
         y += 8
     btn_y = y
     y += HUD_BTN_H
+    mic_y = y + 8
+    y = mic_y + HUD_BTN_H
     y += 10
     footer_cy = y + 5
     card_h = y + 18
@@ -379,20 +392,22 @@ def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
         return "normal"
 
     def draw_button(x1: int, label: str, palette: dict, icon: str,
-                    state: str) -> None:
+                    state: str, width: int | None = None, y1: int | None = None) -> None:
         bg, edge, fg = palette[state]
-        y1, y2 = btn_y, btn_y + HUD_BTN_H
+        width = btn_w if width is None else width
+        y1 = btn_y if y1 is None else y1
+        y2 = y1 + HUD_BTN_H
         draw.rounded_rectangle(
-            [x1 * S, y1 * S, (x1 + btn_w) * S, y2 * S],
+            [x1 * S, y1 * S, (x1 + width) * S, y2 * S],
             radius=9 * S, fill=bg, outline=edge, width=S)
         if state != "pressed" and icon in ("pause", "play"):
             draw.rounded_rectangle(
                 [(x1 + 1.2) * S, (y1 + 1.2) * S,
-                 (x1 + btn_w - 1.2) * S, (y2 - 1.2) * S],
+                 (x1 + width - 1.2) * S, (y2 - 1.2) * S],
                 radius=8 * S, outline=(255, 255, 255, 34), width=max(1, S // 2))
         tw = draw.textlength(label, font=btn_font) / S
         total = 10 + 7 + tw
-        gx = x1 + (btn_w - total) / 2
+        gx = x1 + (width - total) / 2
         cy = (y1 + y2) / 2
         if icon == "pause":
             draw.rounded_rectangle(
@@ -405,6 +420,24 @@ def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
             draw.polygon(
                 [(gx + 1.0) * S, (cy - 4.7) * S, (gx + 1.0) * S, (cy + 4.7) * S,
                  (gx + 9.0) * S, cy * S], fill=fg)
+        elif icon in ("mic", "mic_off"):
+            lw = max(1, round(1.3 * S))
+            draw.rounded_rectangle(
+                [(gx + 2.3) * S, (cy - 4.8) * S, (gx + 6.7) * S, (cy + 0.9) * S],
+                radius=2.2 * S, fill=fg)
+            draw.arc(
+                [(gx + 0.5) * S, (cy - 1.7) * S, (gx + 8.5) * S, (cy + 4.9) * S],
+                0, 180, fill=fg, width=lw)
+            draw.line(
+                [(gx + 4.5) * S, (cy + 4.7) * S, (gx + 4.5) * S, (cy + 7.0) * S],
+                fill=fg, width=lw)
+            draw.line(
+                [(gx + 2.2) * S, (cy + 7.0) * S, (gx + 6.8) * S, (cy + 7.0) * S],
+                fill=fg, width=lw)
+            if icon == "mic_off":
+                _polyline(draw, [((gx + 0.2) * S, (cy + 7.2) * S),
+                                 ((gx + 8.8) * S, (cy - 5.2) * S)],
+                          fg, round(1.8 * S))
         else:
             lw = round(2.0 * S)
             _polyline(draw, [((gx + 1.0) * S, (cy - 3.9) * S),
@@ -418,15 +451,21 @@ def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
                 BTN_RESUME if paused else BTN_PAUSE,
                 "play" if paused else "pause", btn_state("pause"))
     draw_button(cx1, "Закрыть доступ", BTN_CLOSE, "close", btn_state("close"))
+    full_w = HUD_W - 2 * HUD_PAD_X
+    draw_button(px1, "Включить микрофон" if mic_muted else "Выключить микрофон",
+                BTN_MIC_MUTED if mic_muted else BTN_MIC_ON,
+                "mic_off" if mic_muted else "mic", btn_state("mic"),
+                width=full_w, y1=mic_y)
     buttons = [
         (px1, btn_y, px1 + btn_w, btn_y + HUD_BTN_H, "pause"),
         (cx1, btn_y, cx1 + btn_w, btn_y + HUD_BTN_H, "close"),
+        (px1, mic_y, px1 + full_w, mic_y + HUD_BTN_H, "mic"),
     ]
 
     # ---- footer hotkeys hint ----
     hint = _ellipsize(
         draw,
-        "Ctrl+Alt+K — пауза/продолжить · Ctrl+Alt+Q — закрыть доступ",
+        "Ctrl+Alt+K — пауза · Ctrl+Alt+M — микрофон · Ctrl+Alt+Q — закрыть",
         footer_font, (HUD_W - 28) * S)
     draw.text(((HUD_W / 2) * S, (footer_cy + 0.5) * S), hint,
               font=footer_font, fill=DIM, anchor="mm")
@@ -917,9 +956,11 @@ def _voice_hud_line(data, now: float, paused: bool) -> str:
 
 
 class ClaudeCursor:
-    def __init__(self, state: killswitch.ControlState = killswitch.STATE):
+    def __init__(self, state: killswitch.ControlState = killswitch.STATE,
+                 mic_state: killswitch.MicState = killswitch.MIC_STATE):
         self._q: queue.Queue = queue.Queue()
         self._state = state
+        self._mic_state = mic_state
         self.ready = threading.Event()
         self.hwnd = 0
         self.capture_excluded = False
@@ -1085,15 +1126,15 @@ class ClaudeCursor:
             self._state.toggle()
             self._hud_dirty = True
             return
+        if action == "mic":
+            self._mic_state.toggle()
+            self._hud_dirty = True
+            return
         if action == "close":
             # Hide the panel/glow but keep the MCP server connected: agents can
             # still call it and will be asked for access by the user dialog.
             self._state.close_access()
-            for path in (HUD_PATH, ACTIVITY_PATH):
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
+            killswitch.clear_runtime_files()
             self._hide_hud()
             self._hide_cursor()
             if self._edge is not None:
@@ -1113,7 +1154,8 @@ class ClaudeCursor:
         self._dragging = False
 
     def _render_hud(self, hud_mtime, title: str, target: str, tasks: list[str],
-                    active: int, extra: int, paused: bool, voice_line: str = "") -> None:
+                    active: int, extra: int, paused: bool, voice_line: str = "",
+                    mic_muted: bool = False) -> None:
         sw, sh = self._screen_size()
         if self._card_x is None or self._card_y is None:
             self._card_x = max(8, (sw - HUD_W) // 2)
@@ -1123,7 +1165,7 @@ class ClaudeCursor:
 
         img, buttons, card_h = _render_hud_image(
             title, target, tasks, active, extra, paused, self._hover, self._press,
-            voice_line)
+            voice_line, mic_muted)
         self._buttons = buttons
         self._card_h = card_h
         win_w, win_h = img.size
@@ -1148,7 +1190,7 @@ class ClaudeCursor:
             self._hud_shown = True
         self._hud_want_visible = True
         self._hud_sig = (hud_mtime, title, target, paused, tuple(tasks), active,
-                         extra, voice_line, self._hover, self._press)
+                         extra, voice_line, mic_muted, self._hover, self._press)
 
     def _poll_hud(self, now: float, paused: bool) -> None:
         if self._state.is_closed():
@@ -1158,6 +1200,7 @@ class ClaudeCursor:
         entry = _read_json(HUD_PATH)
         activity = _read_json(ACTIVITY_PATH)
         voice_entry = _read_json(VOICE_PATH)
+        mic_muted = bool(self._mic_state.is_muted())
         hud_data = None
         hud_mtime = None
         if entry is not None:
@@ -1187,12 +1230,12 @@ class ClaudeCursor:
         shown_tasks = tasks[:HUD_MAX_TASKS]
         extra = len(tasks) - len(shown_tasks)
         signature = (hud_mtime, title, target, paused, tuple(shown_tasks),
-                     active, extra, voice_line, self._hover, self._press)
+                     active, extra, voice_line, mic_muted, self._hover, self._press)
         if signature == self._hud_sig and self._hud_shown:
             self._hud_want_visible = True
             return
         self._render_hud(hud_mtime, title, target, shown_tasks, active, extra,
-                         paused, voice_line)
+                         paused, voice_line, mic_muted)
 
     # ---- cursor helpers ----
     def _start_glide(self, target) -> None:

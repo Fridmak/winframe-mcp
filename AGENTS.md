@@ -13,7 +13,8 @@ When the user says "установи этот утил: <this repo URL>" or "ins
    - the HUD panel is mandatory while control is active;
    - `Ctrl+Alt+K` pauses/resumes/reopens, `Ctrl+Alt+Q` closes access (hides HUD
      and keeps the server connected; the next tool call asks the user via a
-     Yes/No dialog for permission);
+     Yes/No dialog for permission), and `Ctrl+Alt+M` mutes/unmutes only the
+     microphone (voice input);
    - press `Ctrl+Alt+K` if the panel shows ПАУЗА.
 
 ## Runtime rules for agents using the MCP
@@ -24,6 +25,8 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   HUD/pause/close gate and are local-only (Hex transcription + Windows SAPI).
   Use them only when the user asks to talk by voice, keep turns short, ask one
   question per `voice_ask`, never speak secrets, and stop on `VOICE_ABORTED`.
+  Microphone mute is user-only (`Ctrl+Alt+M` / HUD button): `MIC_MUTED` means do
+  not listen or retry; `voice_say` still works and desktop control stays active.
   `voice_status` is read-only and works while paused for setup checks.
 - Prefer `batch` for repetitive UI sequences and one verification screenshot
   afterwards; prefer `screenshot(window=...)` / `region=...` for checks.

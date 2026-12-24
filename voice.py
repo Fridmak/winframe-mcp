@@ -67,6 +67,10 @@ class NoSpeech(RuntimeError):
     """Listening finished without a non-empty transcript."""
 
 
+class MicMuted(RuntimeError):
+    """The user muted microphone input (HUD button or Ctrl+Alt+M)."""
+
+
 def _kernel32():
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
@@ -526,6 +530,8 @@ def _record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
     Raises VoiceAborted if stop_check reports a reason, VoiceError on audio
     failure, and NoSpeech when no speech starts within timeout_seconds.
     """
+    if killswitch.MIC_STATE.is_muted():
+        raise MicMuted()
     reason = _stop_reason(stop_check)
     if reason:
         raise VoiceAborted(reason)
@@ -550,6 +556,8 @@ def _record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
                             dtype="float32", blocksize=BLOCK_FRAMES) as stream:
             while True:
+                if killswitch.MIC_STATE.is_muted():
+                    raise MicMuted()
                 reason = _stop_reason(stop_check)
                 if reason:
                     raise VoiceAborted(reason)
@@ -591,7 +599,7 @@ def _record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
 
                 if elapsed >= timeout_seconds:
                     break
-    except VoiceAborted:
+    except (VoiceAborted, MicMuted):
         raise
     except VoiceError:
         raise
@@ -631,11 +639,15 @@ def listen(timeout_seconds: float = DEFAULT_LISTEN_SECONDS,
                          f"and {MAX_SILENCE_SECONDS:g}")
     chosen_model = resolve_model(model)
     chosen_language = resolve_language(language)
+    if killswitch.MIC_STATE.is_muted():
+        raise MicMuted()
     reason = _stop_reason(stop_check)
     if reason:
         raise VoiceAborted(reason)
 
     with audio_lock():
+        if killswitch.MIC_STATE.is_muted():
+            raise MicMuted()
         reason = _stop_reason(stop_check)
         if reason:
             raise VoiceAborted(reason)
@@ -675,8 +687,13 @@ def status() -> dict:
         "input_error": None,
         "output_error": None,
         "audio_busy": False,
+        "microphone_muted": False,
         "activity": read_state(),
     }
+    try:
+        result["microphone_muted"] = killswitch.MIC_STATE.is_muted()
+    except Exception:
+        result["microphone_muted"] = True
     try:
         result["model"] = resolve_model(None)
         result["language"] = resolve_language(None)
