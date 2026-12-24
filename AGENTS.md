@@ -43,6 +43,10 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   not override it unless the user explicitly asks for faster/slower speech.
   Short speech during TTS is held for 10 s and queued if the user then mutes.
   `voice_status` is read-only and works while paused for setup checks.
+- **Finishing:** call `release_control` when the desktop task is complete or
+  before ending your reply when no more desktop tools are needed. It closes
+  access, hides the HUD/glow/pointer and frees the screen. Only the user can
+  reopen; the server also releases control when its last MCP session ends.
 - Prefer `batch` for repetitive UI sequences and one verification screenshot
   afterwards; prefer `screenshot(window=...)` / `region=...` for checks.
 - Do not resume control yourself; only the user presses `Ctrl+Alt+K` / the

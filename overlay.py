@@ -1271,6 +1271,9 @@ class ClaudeCursor:
     def _poll_hud(self, now: float, paused: bool) -> None:
         if self._state.is_closed():
             self._hide_hud()
+            self._hide_cursor()
+            if self._edge is not None:
+                self._edge.hide()
             return
         self._hud_dirty = False
         entry = _read_json(HUD_PATH)

@@ -2,7 +2,7 @@
 
 ## Components
 
-- `server.py` — MCP server `winframe` (31 tools). Loads lazily
+- `server.py` — MCP server `winframe` (32 tools). Loads lazily
   `uiautomation`, `mss`, `sounddevice`/NumPy (voice), and runs OpenCV/NumPy
   template matching in a short-lived subprocess (`find_on_screen`). All tools
   except read-only `control_status` and `voice_status` are wrapped by `_guard`:
@@ -29,6 +29,12 @@
   missing = unmuted, corrupt = muted), `RateState` (`voice-rate.json`, integer
   -10..10, missing/corrupt = 0), tray icon; the process stays connected when
   access is closed.
+- `lifecycle.py` — session registry under `%LOCALAPPDATA%\winframe\sessions`
+  (`PID` + process create-time markers), stale-marker cleanup, and
+  `close_control()` (latches closed+paused, removes HUD/activity/voice markers).
+  Each MCP server registers at start and unregisters in `finally`; when the last
+  live session ends, control is released automatically. `release_control` lets
+  the agent do the same explicitly before finishing a task.
 - `voice.py` — local voice I/O. `speak` runs Windows SAPI in a short-lived
   helper process (`voice.py --tts-worker`) under `Local\WinFrameVoiceAudio`.
   A singleton background listener (`voice.py --daemon`, mutex
@@ -87,6 +93,9 @@
   stop-speech button and removed by `speak` when it finishes.
 - `voice-daemon.json` — listener `pid`, `started_at` and `code_mtime` stamp;
   `ensure_daemon` replaces a running listener whose `voice.py` version changed.
+- `sessions/session-<pid>.json` — connected MCP server marker (`pid`,
+  `create_time`, `started_at`); removed on clean disconnect and stale PIDs are
+  cleaned on startup/scan. Closing the last live session calls `close_control`.
 - `voice-tmp/` — short-lived WAV recordings; each file is deleted in `finally`
   and leftovers older than 1 h are removed at server startup.
 - `tray-active.ico`, `tray-paused.ico`.
@@ -141,3 +150,19 @@ workspace's active recording untouched.
    `voice_listen`/`voice_ask` raise `MIC_MUTED` only when nothing queued or
    captured arrives within a short flush grace. Desktop tools, `voice_say` and
    queued messages remain available; agents cannot unmute.
+9. An agent must not leave control open when it disconnects: `release_control`
+   latches closed+paused and hides HUD/glow/cursor, and the last MCP session to
+   unregister triggers the same close automatically. Only the user can reopen
+   access. The HUD is excluded from screenshots and hidden immediately on close.
+
+## Latency budget (voice)
+
+Typical time from end of user speech to a profile in the agent inbox:
+`DEFAULT_SILENCE_SECONDS` (0.8 s trailing silence) + Hex local inference
+(~0.55-0.7 s measured with the running Hex app) + 0.05 s inbox polling
+(+0.25 s cooldown before `voice_ask` listens). The CLI wrapper `hex transcribe`
+measured 0.67-0.87 s versus 0.54-0.62 s through the running Hex local API; it is
+kept for compatibility. Longer perceived delays (age_seconds in the tens of
+seconds) came from the agent not polling `voice_inbox` while busy, not from
+audio capture: MCP is pull-based and cannot interrupt model text generation,
+though it can stop TTS via barge-in.

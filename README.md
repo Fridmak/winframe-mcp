@@ -29,7 +29,7 @@ If it shows **ПАУЗА**, the user must press `Ctrl+Alt+K` (or click «Про�
 
 Two local MCP servers:
 
-- **`winframe`** (31 tools): Windows desktop GUI control — screen
+- **`winframe`** (32 tools): Windows desktop GUI control — screen
   screenshots (native 1:1 by default), mouse/keyboard (background window
   messages/UIA first, brief real-cursor fallback), UI Automation find/click,
   windows/programs, virtual AI cursor, edge glow + task HUD, `batch` for up to
@@ -84,6 +84,11 @@ Safety / control model:
 - `Ctrl+Alt+S` or the HUD «Прервать речь» button: stop the current spoken reply
   immediately. The background listener also stops playback after ~2 s of
   meaningful user speech (barge-in).
+- Finishing / disconnect: the agent calls `release_control` when its desktop task
+  is done, which latches access closed+paused and hides the HUD/glow/cursor so the
+  screen is free. The same release happens automatically when the last connected
+  MCP server session ends; only the user can reopen (Ctrl+Alt+K, tray icon or the
+  next tool's access dialog).
 - `Ctrl+Alt+Q` or «Закрыть доступ»: latch closed+paused, clear tasks and hide
   the HUD/glow, but **keep the server connected**. Both MCP servers refuse tools
   while closed. The next tool call from an agent shows the user a topmost Yes/No
@@ -114,7 +119,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (143 tests).
+4. runs the test suite (146 tests).
 
 ## Requirements
 
@@ -146,8 +151,9 @@ stale recordings older than 1 h are cleaned at server startup), persistent
 speech rate), `voice-inbox.json` (shared queue of
 up to 20 background transcripts), transient `voice-interrupt.json` (stop
 request) and `voice-daemon.json` (listener pid/code stamp used to replace a
-stale listener after updates), plus tray icons. `actions.log` in the repo
-directory is rotated automatically.
+stale listener after updates), plus `sessions/` markers for connected MCP server
+processes and tray icons. `actions.log` in the repo directory is rotated
+automatically.
 
 ## Limitations
 

@@ -691,11 +691,25 @@ def server_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice, "_TENTATIVE_CAPTURES", [])
     monkeypatch.setattr(killswitch, "SPEECH_INTERRUPT_PATH",
                         tmp_path / "voice-interrupt.json")
+    monkeypatch.setattr(killswitch, "STATE_DIR", tmp_path / "state")
+    (tmp_path / "state").mkdir(exist_ok=True)
     monkeypatch.setattr(killswitch, "MIC_STATE",
                         killswitch.MicState(tmp_path / "voice-mute.json"))
     monkeypatch.setattr(killswitch, "RATE_STATE",
                         killswitch.RateState(tmp_path / "voice-rate.json"))
     return server, state
+
+
+def test_server_release_control_hides_and_latches(server_env):
+    server, state = server_env
+    (killswitch.STATE_DIR / "hud.json").write_text("{}", encoding="utf-8")
+    (killswitch.STATE_DIR / "voice.json").write_text("{}", encoding="utf-8")
+    out = server.release_control()
+    assert out.startswith("CONTROL_CLOSED:")
+    assert state.is_closed() and state.is_paused()
+    assert not (killswitch.STATE_DIR / "hud.json").exists()
+    assert not (killswitch.STATE_DIR / "voice.json").exists()
+    assert server.release_control().startswith("CONTROL_CLOSED:")
 
 
 def test_server_voice_tools_respect_pause_gate(server_env, monkeypatch):

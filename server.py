@@ -48,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bginput  # noqa: E402
 import inputsim  # noqa: E402
 import killswitch  # noqa: E402
+import lifecycle  # noqa: E402
 import overlay  # noqa: E402
 import resources  # noqa: E402
 import routing  # noqa: E402
@@ -239,6 +240,16 @@ HARD RULES:
     because the HUD is missing, stop and tell the user.
   * If a tool reports FAILSAFE, the user hit the emergency stop: stop all actions
     and ask what they want.
+
+FINISHING (free the screen):
+  * When your desktop task is finished, or before ending your reply when you will
+    not need desktop control again, call `release_control`. It hides the HUD and
+    glow, latches access closed+paused and frees the screen. Do not leave the
+    panel visible after finishing. Exception: keep control open only while the
+    user explicitly wants an ongoing interactive or voice session; once they say
+    stop/finish, call release_control. Only the user can reopen access
+    (Ctrl+Alt+K, tray icon or the access-request dialog); the server also closes
+    control automatically when its last connected MCP session ends.
 
 TASKS PANEL (HUD):
   * Call update_hud(title=..., tasks=[...], active=<index>) when you start a desktop task,
@@ -1485,6 +1496,24 @@ def control_status() -> str:
     }, indent=1)
 
 
+@mcp.tool()
+def release_control() -> str:
+    """Close desktop control for the agent and hide the HUD so the screen is free.
+
+    Call this when the desktop task is finished or before ending your reply when
+    you will not need desktop tools again. Access latches closed+paused, HUD/glow/
+    virtual cursor hide, active speech/microphone stop, and every desktop/voice
+    tool refuses until the USER reopens access (Ctrl+Alt+K, tray icon or the next
+    tool's Yes/No access dialog). Safe to call while paused or already closed.
+    Returns "CONTROL_CLOSED: ..." in all cases; never reopens access yourself."""
+    already = killswitch.STATE.is_closed() and killswitch.STATE.is_paused()
+    lifecycle.close_control("agent_release")
+    _audit("CONTROL_RELEASED", reason="agent_release", already_closed=already)
+    return ("CONTROL_CLOSED: HUD/glow hidden and access latched closed+paused. "
+            "The screen is free; only the user can reopen with Ctrl+Alt+K, tray "
+            "icon or an access dialog.")
+
+
 def _voice_call(action: str, fn) -> str:
     try:
         return fn()
@@ -1857,5 +1886,17 @@ if __name__ == "__main__":
     else:
         CURSOR = _CursorProxy()
         threading.Thread(target=_overlay_watchdog, name="overlay-watchdog", daemon=True).start()
+    lifecycle.register_session()
     _MAIN_STARTED = True
-    mcp.run()
+    try:
+        mcp.run()
+    finally:
+        try:
+            last_session = lifecycle.unregister_session()
+            if last_session:
+                lifecycle.close_control("last_session_disconnected")
+                _audit("CONTROL_RELEASED", reason="last_session_disconnected")
+            else:
+                _audit("SESSION_END", pid=os.getpid())
+        except Exception as exc:
+            _audit("SHUTDOWN_CLEANUP_FAILED", error=str(exc)[:200])
