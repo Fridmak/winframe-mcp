@@ -59,6 +59,7 @@ import safety  # noqa: E402
 import voice  # noqa: E402
 import voice_daemon  # noqa: E402
 import voice_store  # noqa: E402
+import voice_tts  # noqa: E402
 import voice_tools  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -1711,10 +1712,18 @@ if __name__ == "__main__":
         _audit("KILL_SWITCH", paused=paused)
         if not paused:
             _ensure_voice_daemon()
+            try:
+                voice_tts.prewarm_async()
+            except Exception:
+                pass
     killswitch.start_controller(on_change=_on_kill_switch)
     if overlay_owner:
         CURSOR = overlay.ClaudeCursor()
         _ensure_voice_daemon()
+        try:
+            voice_tts.prewarm_async()
+        except Exception:
+            pass
     else:
         CURSOR = _CursorProxy()
         threading.Thread(target=_overlay_watchdog, name="overlay-watchdog", daemon=True).start()

@@ -67,13 +67,19 @@
     `paths.TTS_DIR`: Piper and Silero backend discovery/paths, installed voice
     listing, voice matching/defaults, synthesis commands (`piper_tts` /
     `silero-onnx` with SSML prosody rate for Silero and length-scale for Piper),
-    WAV playback through sounddevice, and `describe_backends()` for diagnostics.
-    Silero v5_6_ru is CC BY-NC-SA 4.0 (non-commercial) and never bundled.
+    a persistent warmed Silero helper client (`voice_synth_worker.py` under the
+    TTS venv), interruptible WAV playback through sounddevice with stop polling,
+    and `describe_backends()` for diagnostics. Silero v5_6_ru is CC BY-NC-SA
+    4.0 (non-commercial) and never bundled.
+  - `voice_synth_worker.py` — self-contained JSON-line helper process launched
+    with the optional TTS venv Python; caches the loaded/warmed Silero engine
+    across requests and writes WAVs on demand. Owned and terminated by its
+    WinFrame parent (barge-in, abort or exit closes stdin/terminates).
   - `voice_tts.py` — TTS worker dispatch (`--tts-worker --backend ...`), speech
     request validation (`validate_speech_request`), `resolve_selection` /
     `set_selection` over persisted `voice-tts.json` with SAPI fallback, SAPI
     helper process, voice listing, `speak` orchestration, audio mutex, rate
-    mapping and manual/barge-in interrupt handling.
+    mapping, manual/barge-in interrupt handling and background Silero prewarm.
   - `voice_speech.py` — persistent ordered background speech queue
     (`voice-speech-queue.json`, mutexes `Local\WinFrameSpeechQueue` /
     `Local\WinFrameSpeechWorker`) and singleton `voice.py --speech-worker`

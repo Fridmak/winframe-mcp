@@ -74,6 +74,10 @@ Two local MCP servers:
   --accept-license` / `--voice piper-dmitri` into `%LOCALAPPDATA%\winframe\tts`
   (Silero `v5_6_ru` + runtime ~400 MB, license CC BY-NC-SA 4.0 non-commercial;
   Piper voice + runtime ~200 MB, denis/dmitri voices CC0, runtime GPL-3.0).
+  Silero is kept warm in a persistent helper process: the ONNX engine loads and
+  warms once per speaking WinFrame process (also prewarmed in the background
+  when Silero is configured or selected), so later utterances skip the
+  multi-second cold start; barge-in and pause still stop playback immediately.
   `voice_set_voice(backend, voice)` switches the persisted backend/voice at
   runtime without restart (fallback to SAPI if files are missing);
   `voice_status` reports Hex/model/microphone/daemon/inbox/rate and TTS
@@ -151,7 +155,7 @@ It performs:
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved) and copies the bundled
    agent skill to `~/.config/opencode/skills/winframe/SKILL.md`;
-4. runs the test suite (185 tests).
+4. runs the test suite (191 tests).
 
 ## Requirements
 

@@ -385,6 +385,10 @@ def register_voice_tools(mcp, guard, ctx: VoiceToolContext) -> dict[str, Callabl
             selection = voice_tts.set_selection(backend, voice)
             audit("VOICE_SET_VOICE", backend=selection["backend"],
                   voice=selection["voice"])
+            try:
+                voice_tts.prewarm_async()
+            except Exception:
+                pass
             return json.dumps(selection, ensure_ascii=False)
 
         return voice_call("set_voice", run)

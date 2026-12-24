@@ -2,12 +2,19 @@
 
 Heavy runtimes and voice models live under ``paths.TTS_DIR`` and are installed
 by ``scripts/install_voice.py``; Windows SAPI remains the built-in default.
+Silero runs through a persistent helper process so the ONNX engine stays warm
+across utterances; Piper keeps the one-shot ``piper_tts`` invocation.
 """
 from __future__ import annotations
 
+import collections
+import json
 import os
+import queue
 import subprocess
 import tempfile
+import threading
+import time
 import wave
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
@@ -15,6 +22,8 @@ from xml.sax.saxutils import escape as xml_escape
 import paths
 import voice_errors
 import winproc
+
+SYNTH_WORKER_SCRIPT = Path(__file__).with_name("voice_synth_worker.py")
 
 PIPER_DEFAULT_VOICE = "dmitri"
 PIPER_VOICES = ("dmitri", "denis", "irina", "natasha", "ruslan")
@@ -207,6 +216,15 @@ def _silero_rate_word(rate: int) -> str | None:
     return "x-fast"
 
 
+def _silero_input(text: str, rate: int) -> tuple[str, bool]:
+    """Return the Silero text input and whether it is SSML for the given rate."""
+    rate_word = _silero_rate_word(rate)
+    if rate_word:
+        return (f"<speak><prosody rate='{rate_word}'>"
+                f"{xml_escape(text)}</prosody></speak>"), True
+    return text, False
+
+
 def _run_synthesis(cmd: list[str], backend: str, out_wav: Path,
                    env: dict | None = None) -> None:
     """Run a synthesis command and raise VoiceError on failure or missing WAV."""
@@ -263,24 +281,278 @@ def synthesize_silero(text: str, voice: str, rate: int, out_wav: Path) -> None:
         "--models-dir", str(silero_model_dir()),
         "--speaker", voice,
     ]
-    rate_word = _silero_rate_word(rate)
-    if rate_word:
-        cmd.extend(["--ssml", f"<speak><prosody rate='{rate_word}'>"
-                              f"{xml_escape(text)}</prosody></speak>"])
+    payload, ssml = _silero_input(text, rate)
+    if ssml:
+        cmd.extend(["--ssml", payload])
     else:
-        cmd.append(text)
+        cmd.append(payload)
     cmd.extend(["-o", str(out_wav)])
     _run_synthesis(cmd, "Silero", out_wav)
 
 
-def play_wav(path: Path) -> None:
-    """Play a 16-bit mono/stereo PCM WAV synchronously on the default output."""
+SYNTH_WORKER_POLL_SECONDS = 0.05
+
+
+class _SileroWorkerClient:
+    """Keep one isolated Silero helper process warm for sequential synthesis."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen | None = None
+        self._lines: queue.Queue | None = None
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
+        self._diag_lock = threading.Lock()
+
+    @staticmethod
+    def _pump_stdout(stream, lines: queue.Queue) -> None:
+        """Forward worker stdout lines into a queue and enqueue None at EOF."""
+        try:
+            for line in iter(stream.readline, b""):
+                lines.put(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            lines.put(None)
+
+    @staticmethod
+    def _pump_stderr(stream, tail: collections.deque,
+                     lock: threading.Lock) -> None:
+        """Keep the latest worker stderr lines for error diagnostics."""
+        try:
+            for line in iter(stream.readline, b""):
+                text = line.decode("utf-8", "replace").strip()
+                if text:
+                    with lock:
+                        tail.append(text[:300])
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _diagnostics_unlocked(self) -> str:
+        """Return a short diagnostic tail from the current worker stderr."""
+        with self._diag_lock:
+            lines = list(self._stderr_tail)
+        return " | ".join(lines[-3:])
+
+    def _start_unlocked(self) -> None:
+        """Start the persistent helper with the optional TTS Python runtime."""
+        python = venv_python()
+        if not python.is_file():
+            raise voice_errors.VoiceError(
+                f"Silero synthesis failed: TTS runtime is missing ({python})")
+        script = SYNTH_WORKER_SCRIPT
+        if not script.is_file():
+            raise voice_errors.VoiceError(
+                f"Silero synthesis failed: helper script is missing ({script})")
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        try:
+            proc = subprocess.Popen(
+                [str(python), str(script)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=env,
+                creationflags=winproc.create_no_window(),
+            )
+        except OSError as exc:
+            raise voice_errors.VoiceError(
+                f"Silero synthesis failed to start: {exc}") from exc
+        lines: queue.Queue = queue.Queue()
+        tail: collections.deque[str] = collections.deque(maxlen=20)
+        diag_lock = threading.Lock()
+        self._proc = proc
+        self._lines = lines
+        self._stderr_tail = tail
+        self._diag_lock = diag_lock
+        threading.Thread(target=self._pump_stdout, args=(proc.stdout, lines),
+                         name="silero-stdout", daemon=True).start()
+        threading.Thread(target=self._pump_stderr,
+                         args=(proc.stderr, tail, diag_lock),
+                         name="silero-stderr", daemon=True).start()
+
+    def _stop_unlocked(self) -> None:
+        """Terminate the helper process and drop its pipes."""
+        proc = self._proc
+        self._proc = None
+        self._lines = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        winproc.terminate_process(proc)
+
+    def shutdown(self) -> None:
+        """Terminate the helper process, if running, and release its pipes."""
+        with self._lock:
+            self._stop_unlocked()
+
+    def request(self, payload: dict, stop_check=None,
+                timeout: float = SYNTH_TIMEOUT_SECONDS) -> dict:
+        """Send one JSON request to the warm helper and wait for its response.
+
+        Serializes requests across threads. Raises VoiceAborted when stop_check
+        reports a reason (terminating the helper mid-request), and VoiceError on
+        timeout, helper failure or an error response.
+        """
+        reason = winproc.stop_reason(stop_check)
+        if reason:
+            raise voice_errors.VoiceAborted(reason)
+        with self._lock:
+            reason = winproc.stop_reason(stop_check)
+            if reason:
+                raise voice_errors.VoiceAborted(reason)
+            if self._proc is None or self._proc.poll() is not None:
+                self._stop_unlocked()
+                self._start_unlocked()
+            proc = self._proc
+            lines = self._lines
+            try:
+                raw = (json.dumps(payload, ensure_ascii=True,
+                                  separators=(",", ":")) + "\n").encode("ascii")
+                proc.stdin.write(raw)
+                proc.stdin.flush()
+            except (OSError, ValueError) as exc:
+                detail = self._diagnostics_unlocked()
+                self._stop_unlocked()
+                suffix = f" ({detail})" if detail else ""
+                raise voice_errors.VoiceError(
+                    f"Silero synthesis failed: helper write failed: {exc}{suffix}"
+                ) from exc
+            deadline = time.monotonic() + float(timeout)
+            while True:
+                reason = winproc.stop_reason(stop_check)
+                if reason:
+                    self._stop_unlocked()
+                    raise voice_errors.VoiceAborted(reason)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._stop_unlocked()
+                    raise voice_errors.VoiceError(
+                        f"Silero synthesis timed out after {timeout:g} s")
+                try:
+                    line = lines.get(
+                        timeout=min(SYNTH_WORKER_POLL_SECONDS, remaining))
+                except queue.Empty:
+                    continue
+                if line is None:
+                    code = proc.poll()
+                    detail = self._diagnostics_unlocked()
+                    self._stop_unlocked()
+                    message = (f"Silero synthesis failed: helper exited with "
+                               f"code {code}")
+                    if detail:
+                        message += f": {detail}"
+                    raise voice_errors.VoiceError(message)
+                try:
+                    response = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if not isinstance(response, dict):
+                    continue
+                if response.get("ok"):
+                    return response
+                error = str(response.get("error") or "unknown error")[:500]
+                raise voice_errors.VoiceError(
+                    f"Silero synthesis failed: {error}")
+
+
+_SILERO_WORKER = _SileroWorkerClient()
+
+
+def silero_worker_available() -> bool:
+    """Return whether the isolated Python runtime and persistent Silero helper exist."""
+    return venv_python().is_file() and SYNTH_WORKER_SCRIPT.is_file()
+
+
+def warmup_silero(voice: str, *, stop_check=None,
+                  timeout: float = SYNTH_TIMEOUT_SECONDS) -> None:
+    """Load and warm the Silero engine in the persistent helper for voice.
+
+    Raises VoiceError when the voice is unavailable or the helper fails/times
+    out, and VoiceAborted when stop_check reports pause, close or HUD loss.
+    """
+    if not voice_ready("silero", voice):
+        raise voice_errors.VoiceError(
+            f"Silero voice '{voice}' is not installed; run {SILERO_INSTALL_HINT}")
+    if not silero_worker_available():
+        raise voice_errors.VoiceError(
+            "Silero persistent runtime is unavailable; reinstall with "
+            "scripts/install_voice.py")
+    _SILERO_WORKER.request({
+        "cmd": "warmup",
+        "backend": "silero",
+        "models_dir": str(silero_model_dir().resolve()),
+        "version": SILERO_MODEL_VERSION,
+        "voice": voice,
+    }, stop_check=stop_check, timeout=timeout)
+
+
+def synthesize_silero_warm(text: str, voice: str, rate: int, out_wav: Path, *,
+                           stop_check=None,
+                           timeout: float = SYNTH_TIMEOUT_SECONDS) -> None:
+    """Synthesize text to out_wav with the persistent Silero helper.
+
+    Reuses the loaded/warmed engine across calls in this WinFrame process.
+    Raises VoiceError when the voice/runtime is missing, synthesis fails or
+    times out, and VoiceAborted when stop_check reports a reason.
+    """
+    if not voice_ready("silero", voice):
+        raise voice_errors.VoiceError(
+            f"Silero voice '{voice}' is not installed; run {SILERO_INSTALL_HINT}")
+    if not silero_worker_available():
+        raise voice_errors.VoiceError(
+            "Silero synthesis failed: persistent runtime is unavailable; "
+            "reinstall with scripts/install_voice.py")
+    payload, ssml = _silero_input(text, rate)
+    out_path = Path(out_wav).resolve()
+    _SILERO_WORKER.request({
+        "cmd": "synthesize",
+        "backend": "silero",
+        "models_dir": str(silero_model_dir().resolve()),
+        "version": SILERO_MODEL_VERSION,
+        "voice": voice,
+        "text": payload,
+        "ssml": ssml,
+        "output": str(out_path),
+    }, stop_check=stop_check, timeout=timeout)
+    if not out_path.is_file() or out_path.stat().st_size <= 0:
+        raise voice_errors.VoiceError(
+            "Silero synthesis failed: output WAV was not created")
+
+
+def shutdown_neural_worker() -> None:
+    """Stop this process's persistent neural helper and release its memory."""
+    _SILERO_WORKER.shutdown()
+
+
+def play_wav(path: Path, stop_check=None,
+             timeout_seconds: float | None = None) -> None:
+    """Play a 16-bit mono/stereo PCM WAV synchronously on the default output.
+
+    stop_check is polled during playback; a non-empty reason stops the stream
+    and raises VoiceAborted. timeout_seconds bounds synthesis-independent
+    playback and raises VoiceError when exceeded; None disables the timeout.
+    """
     try:
         import numpy as np
         import sounddevice as sd
     except Exception as exc:
         raise voice_errors.VoiceError(
             "sounddevice and numpy are required to play neural TTS audio") from exc
+    started = time.monotonic()
+    deadline = (started + float(timeout_seconds)
+                if timeout_seconds is not None else None)
     try:
         with wave.open(str(path), "rb") as wav:
             channels = wav.getnchannels()
@@ -293,13 +565,76 @@ def play_wav(path: Path) -> None:
         audio = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         if channels > 1:
             audio = audio.reshape(-1, channels).mean(axis=1)
+        reason = winproc.stop_reason(stop_check)
+        if reason:
+            raise voice_errors.VoiceAborted(reason)
         sd.play(audio, sample_rate)
-        sd.wait()
+        try:
+            stream = None
+            try:
+                stream = sd.get_stream()
+            except Exception:
+                stream = None
+            while True:
+                reason = winproc.stop_reason(stop_check)
+                if reason:
+                    raise voice_errors.VoiceAborted(reason)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise voice_errors.VoiceError(
+                        f"audio playback timed out after {timeout_seconds:g} s")
+                if stream is None or not getattr(stream, "active", False):
+                    break
+                time.sleep(0.05)
+            sd.wait()
+            reason = winproc.stop_reason(stop_check)
+            if reason:
+                raise voice_errors.VoiceAborted(reason)
+        except Exception:
+            try:
+                sd.stop()
+            except Exception:
+                pass
+            raise
     except voice_errors.VoiceError:
         raise
     except Exception as exc:
         raise voice_errors.VoiceError(
             f"audio playback failed: {type(exc).__name__}: {exc}") from exc
+
+
+def synthesize_and_play_silero(text: str, voice: str, rate: int, *,
+                               stop_check=None,
+                               timeout: float | None = None) -> None:
+    """Synthesize with the warm Silero helper and play synchronously.
+
+    stop_check aborts either synthesis waiting or playback; timeout optionally
+    bounds both phases together and raises VoiceError on expiry.
+    """
+    deadline = (time.monotonic() + float(timeout)
+                if timeout is not None else None)
+    try:
+        paths.VOICE_TMP_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix="tts-", suffix=".wav", dir=str(paths.VOICE_TMP_DIR))
+        os.close(fd)
+        out_wav = Path(tmp_name)
+    except OSError as exc:
+        raise voice_errors.VoiceError(f"cannot create TTS temp file: {exc}") from exc
+    try:
+        synth_timeout = SYNTH_TIMEOUT_SECONDS
+        if deadline is not None:
+            synth_timeout = max(0.1, deadline - time.monotonic())
+        synthesize_silero_warm(text, voice, rate, out_wav,
+                               stop_check=stop_check, timeout=synth_timeout)
+        play_timeout = None
+        if deadline is not None:
+            play_timeout = max(0.1, deadline - time.monotonic())
+        play_wav(out_wav, stop_check=stop_check, timeout_seconds=play_timeout)
+    finally:
+        try:
+            out_wav.unlink()
+        except OSError:
+            pass
 
 
 def synthesize_and_play(backend: str, text: str, voice: str, rate: int) -> None:

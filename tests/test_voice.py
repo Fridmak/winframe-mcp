@@ -20,6 +20,7 @@ import voice_daemon
 import voice_engine
 import voice_speech
 import voice_store
+import voice_synth_worker
 import voice_tts
 import winproc
 import overlay_render
@@ -375,6 +376,187 @@ def test_voice_backends_build_synthesis_commands(voice_env, monkeypatch):
     monkeypatch.setattr(voice_backends.subprocess, "run", lambda *a, **k: FailingProc())
     with pytest.raises(voice_errors.VoiceError, match="Piper synthesis failed: boom"):
         voice_backends.synthesize_piper("Привет", "dmitri", 0, voice_env / "bad.wav")
+
+
+def test_synth_worker_protocol_reuses_cached_engine(voice_env, monkeypatch):
+    created = []
+    calls = []
+
+    class FakeEngine:
+        def synthesize(self, text, speaker):
+            calls.append(("warm", text, speaker))
+
+        def synthesize_to_file(self, text, output, speaker, ssml):
+            calls.append(("file", text, speaker, ssml))
+            Path(output).write_bytes(b"RIFF")
+
+    def fake_engine(models_dir, version, engines):
+        key = ("silero", models_dir, version)
+        if key not in engines:
+            engines[key] = FakeEngine()
+            created.append(key)
+        return engines[key]
+
+    monkeypatch.setattr(voice_synth_worker, "_silero_engine", fake_engine)
+    engines = {}
+    base = {
+        "backend": "silero",
+        "models_dir": str(voice_env),
+        "version": "v5_6_ru",
+        "voice": "baya",
+    }
+    assert voice_synth_worker.handle_request(
+        {**base, "cmd": "warmup"}, engines) == {"ok": True}
+    output = voice_env / "worker.wav"
+    assert voice_synth_worker.handle_request({
+        **base, "cmd": "synthesize", "text": "Привет", "ssml": False,
+        "output": str(output),
+    }, engines) == {"ok": True}
+    assert output.read_bytes() == b"RIFF"
+    assert len(created) == 1
+    assert calls == [("warm", "Да.", "baya"), ("file", "Привет", "baya", False)]
+    assert voice_synth_worker.handle_request({"cmd": "shutdown"}, engines) == {
+        "ok": True, "shutdown": True}
+    with pytest.raises(ValueError, match="unsupported persistent TTS backend"):
+        voice_synth_worker.handle_request({**base, "cmd": "warmup",
+                                           "backend": "piper"}, engines)
+
+
+def test_silero_worker_client_reuses_process_and_warms_engine(
+        voice_env, monkeypatch):
+    _install_fake_silero()
+    log = voice_env / "worker-log.txt"
+    script = voice_env / "fake_synth_worker.py"
+    script.write_text(
+        "import json, pathlib, sys\n"
+        f"log = pathlib.Path({str(log)!r})\n"
+        "with log.open('a', encoding='utf-8') as f:\n"
+        "    f.write('start;')\n"
+        "for raw in sys.stdin.buffer:\n"
+        "    if not raw.strip():\n"
+        "        continue\n"
+        "    req = json.loads(raw.decode('utf-8'))\n"
+        "    with log.open('a', encoding='utf-8') as f:\n"
+        "        f.write(str(req.get('cmd')) + ';')\n"
+        "    if req.get('cmd') == 'synthesize':\n"
+        "        pathlib.Path(req['output']).write_bytes(b'RIFF-test')\n"
+        "    sys.stdout.write(json.dumps({'ok': True}) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "    if req.get('cmd') == 'shutdown':\n"
+        "        break\n",
+        encoding="utf-8")
+    monkeypatch.setattr(voice_backends, "venv_python", lambda: Path(sys.executable))
+    monkeypatch.setattr(voice_backends, "SYNTH_WORKER_SCRIPT", script)
+    client = voice_backends._SileroWorkerClient()
+    monkeypatch.setattr(voice_backends, "_SILERO_WORKER", client)
+    try:
+        voice_backends.warmup_silero("baya")
+        first = voice_env / "one.wav"
+        second = voice_env / "two.wav"
+        voice_backends.synthesize_silero_warm("Привет", "baya", 0, first)
+        voice_backends.synthesize_silero_warm("Ещё", "baya", 4, second)
+        assert first.read_bytes() == b"RIFF-test"
+        assert second.read_bytes() == b"RIFF-test"
+        events = log.read_text(encoding="utf-8")
+        assert events == "start;warmup;synthesize;synthesize;"
+        assert client._proc is not None and client._proc.poll() is None
+    finally:
+        client.shutdown()
+
+
+def test_silero_worker_request_aborts_and_terminates_helper(
+        voice_env, monkeypatch):
+    _install_fake_silero()
+    script = voice_env / "slow_synth_worker.py"
+    script.write_text(
+        "import sys, time\n"
+        "for raw in sys.stdin.buffer:\n"
+        "    time.sleep(10)\n",
+        encoding="utf-8")
+    monkeypatch.setattr(voice_backends, "venv_python", lambda: Path(sys.executable))
+    monkeypatch.setattr(voice_backends, "SYNTH_WORKER_SCRIPT", script)
+    client = voice_backends._SileroWorkerClient()
+    calls = {"count": 0}
+
+    def stop_check():
+        calls["count"] += 1
+        return "paused by the user" if calls["count"] >= 3 else None
+
+    with pytest.raises(voice_errors.VoiceAborted, match="paused by the user"):
+        client.request({"cmd": "warmup"}, stop_check=stop_check, timeout=5)
+    assert client._proc is None
+
+
+def test_play_wav_stops_on_stop_check(voice_env, monkeypatch):
+    path = voice_env / "tone.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(b"\x00\x00" * 4800)
+    stopped = []
+    stream = types.SimpleNamespace(active=True)
+    fake_sd = types.ModuleType("sounddevice")
+
+    def fake_play(audio, sample_rate):
+        assert len(audio) == 4800 and sample_rate == 48000
+
+    def fake_stop():
+        stopped.append(True)
+        stream.active = False
+
+    fake_sd.play = fake_play
+    fake_sd.get_stream = lambda: stream
+    fake_sd.stop = fake_stop
+    fake_sd.wait = lambda: None
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+    calls = {"count": 0}
+
+    def stop_check():
+        calls["count"] += 1
+        return "barge_in" if calls["count"] >= 2 else None
+
+    with pytest.raises(voice_errors.VoiceAborted, match="barge_in"):
+        voice_backends.play_wav(path, stop_check=stop_check)
+    assert stopped == [True]
+
+
+def test_run_tts_routes_silero_to_warm_helper(voice_env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(voice_backends, "silero_worker_available", lambda: True)
+    monkeypatch.setattr(
+        voice_backends, "synthesize_and_play_silero",
+        lambda text, voice, rate, *, stop_check=None, timeout=None:
+            calls.append((text, voice, rate, timeout)))
+    voice_tts._run_tts("Привет", "baya", 2, backend="silero")
+    assert calls and calls[0][:3] == ("Привет", "baya", 2)
+    assert calls[0][3] >= 20.0
+
+
+def test_prewarm_async_warms_configured_silero_once(voice_env, monkeypatch):
+    done = threading.Event()
+    calls = []
+    monkeypatch.setattr(voice_tts, "_PREWARM_ACTIVE", set())
+    monkeypatch.setattr(voice_tts, "_PREWARM_DONE", set())
+    monkeypatch.setattr(voice_tts, "resolve_selection",
+                        lambda voice_override=None: ("silero", "baya"))
+    monkeypatch.setattr(voice_backends, "silero_worker_available", lambda: True)
+    monkeypatch.setattr(voice_backends, "voice_ready",
+                        lambda backend, voice: True)
+
+    def fake_warmup(voice):
+        calls.append(voice)
+        done.set()
+
+    monkeypatch.setattr(voice_backends, "warmup_silero", fake_warmup)
+    voice_tts.prewarm_async()
+    assert done.wait(timeout=2)
+    deadline = time.monotonic() + 2
+    while ("silero", "baya") not in voice_tts._PREWARM_DONE and time.monotonic() < deadline:
+        time.sleep(0.01)
+    voice_tts.prewarm_async()
+    time.sleep(0.05)
+    assert calls == ["baya"]
 
 
 def test_install_voice_target_parsing():

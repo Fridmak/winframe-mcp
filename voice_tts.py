@@ -5,6 +5,7 @@ import contextlib
 import json
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +19,9 @@ import winproc
 MAX_SPEAK_CHARS = 1500
 AUDIO_MUTEX_NAME = "Local\\WinFrameVoiceAudio"
 _BARGE_IN_SENTINEL = "__winframe_barge_in__"
+_PREWARM_LOCK = threading.Lock()
+_PREWARM_ACTIVE: set[tuple[str, str]] = set()
+_PREWARM_DONE: set[tuple[str, str]] = set()
 
 
 @contextlib.contextmanager
@@ -126,12 +130,17 @@ def tts_worker_voices() -> int:
 
 def _run_tts(text: str, voice: str, rate: int, stop_check=None,
              backend: str = "sapi") -> None:
+    """Run one utterance, keeping Silero warm in this process when available."""
     reason = winproc.stop_reason(stop_check)
     if reason:
         raise voice_errors.VoiceAborted(reason)
+    timeout = min(300.0, max(20.0, 15.0 + len(text) * 0.8))
+    if backend == "silero" and voice_backends.silero_worker_available():
+        voice_backends.synthesize_and_play_silero(
+            text, voice, rate, stop_check=stop_check, timeout=timeout)
+        return
     cmd = [sys.executable, _voice_script(), "--tts-worker",
            "--backend", backend, "--voice", voice, "--rate", str(rate)]
-    timeout = min(300.0, max(20.0, 15.0 + len(text) * 0.8))
     rc, _out, err = winproc.run_monitored(
         cmd, timeout=timeout, stop_check=stop_check,
         input_bytes=text.encode("utf-8"))
@@ -235,6 +244,42 @@ def resolve_selection(voice_override: str | None = None) -> tuple[str, str]:
     if not voice:
         return "sapi", ""
     return backend, voice
+
+
+def prewarm_async() -> None:
+    """Warm the configured Silero helper in the background without blocking speech.
+
+    No-op for SAPI/Piper, unavailable files, or when this voice is already
+    warming or warmed in the current process.
+    """
+    try:
+        backend, voice = resolve_selection()
+    except voice_errors.VoiceError:
+        return
+    if (backend != "silero" or not voice
+            or not voice_backends.silero_worker_available()
+            or not voice_backends.voice_ready(backend, voice)):
+        return
+    key = (backend, voice)
+    with _PREWARM_LOCK:
+        if key in _PREWARM_ACTIVE or key in _PREWARM_DONE:
+            return
+        _PREWARM_ACTIVE.add(key)
+
+    def run() -> None:
+        ok = False
+        try:
+            voice_backends.warmup_silero(voice)
+            ok = True
+        except Exception:
+            pass
+        finally:
+            with _PREWARM_LOCK:
+                _PREWARM_ACTIVE.discard(key)
+                if ok:
+                    _PREWARM_DONE.add(key)
+
+    threading.Thread(target=run, name="voice-prewarm", daemon=True).start()
 
 
 def set_selection(backend: str, voice: str = "") -> dict:

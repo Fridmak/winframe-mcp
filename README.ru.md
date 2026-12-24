@@ -65,6 +65,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
   `--voice piper-dmitri` в `%LOCALAPPDATA%\winframe\tts` (Silero `v5_6_ru` с
   рантаймом ~400 МБ, лицензия CC BY-NC-SA 4.0 некоммерческая; Piper с голосом
   ~200 МБ, голоса denis/dmitri CC0, рантайм GPL-3.0).
+  Silero держится прогретым в постоянном процессе-помощнике: ONNX-движок
+  загружается и прогревается один раз на говорящий процесс WinFrame (также
+  прогревается в фоне при выборе Silero), поэтому следующие фразы не платят
+  многсекундный холодный старт; перебивание и пауза по-прежнему сразу
+  останавливают воспроизведение.
   `voice_set_voice(backend, voice)` переключает сохранённые бэкенд и голос на
   лету без перезапуска (если файлов нет — откат на SAPI); `voice_status`
   показывает готовность Hex/модели/микрофона/слушателя/очереди/скорости речи,
@@ -126,7 +131,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 Скрипт создаёт `.venv`, ставит зависимости, ставит и патчит `windows-mcp==0.9.1`,
 прописывает оба сервера в `~/.config/opencode/opencode.json` (с бэкапом
 `.bak-mcp-install`), копирует скилл агента в
-`~/.config/opencode/skills/winframe/SKILL.md`, запускает тесты (185).
+`~/.config/opencode/skills/winframe/SKILL.md`, запускает тесты (191).
 
 Файлы состояния лежат в `%LOCALAPPDATA%\winframe`: `control-state.json`,
 `hud.json`, `activity.json`, `hud-pos.json`, временные `voice.json`,

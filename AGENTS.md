@@ -83,10 +83,12 @@ When the user says "установи этот утил: <this repo URL>" or "ins
 - `voice_daemon.py` uses the running Hex local API for fast/partial
   transcription with `hex transcribe` CLI fallback, `voice_speech.py` owns the
   async TTS queue worker, `voice_backends.py` drives optional Piper/Silero
-  synthesis and playback, and `voice_tts.py` runs a short-lived TTS worker
-  (`voice.py --tts-worker --backend ...`); `sounddevice` is pinned in
-  `requirements.txt`. Modules access runtime paths through `paths` and shared
-  state through `control_state` rather than importing each other's globals.
+  synthesis and keeps Silero warm in a persistent `voice_synth_worker.py` helper
+  under the TTS venv, and `voice_tts.py` runs short-lived `voice.py --tts-worker`
+  helpers for SAPI/Piper while routing Silero to the warm helper (plus
+  background prewarm); `sounddevice` is pinned in `requirements.txt`. Modules
+  access runtime paths through `paths` and shared state through `control_state`
+  rather than importing each other's globals.
 - The OpenCode skill for agents using this MCP lives in
   `skills/winframe/SKILL.md`; `install/register_opencode.py` copies it to
   `~/.config/opencode/skills/winframe/SKILL.md` during install.
