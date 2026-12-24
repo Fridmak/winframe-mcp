@@ -32,6 +32,7 @@ except Exception:
     except Exception:
         pass
 
+import atomic_io
 import control_state
 import paths
 from overlay_render import (
@@ -535,11 +536,7 @@ class ClaudeCursor:
 
     def _save_hud_pos(self) -> None:
         try:
-            HUD_POS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            tmp = HUD_POS_PATH.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"x": self._card_x, "y": self._card_y}),
-                           encoding="utf-8")
-            tmp.replace(HUD_POS_PATH)
+            atomic_io.write_json(HUD_POS_PATH, {"x": self._card_x, "y": self._card_y})
         except OSError:
             pass
 

@@ -7,6 +7,7 @@ import threading
 import time
 from pathlib import Path
 
+import atomic_io
 import paths
 
 
@@ -48,11 +49,11 @@ class ControlState:
     def set_state(self, paused: bool, closed: bool = False) -> None:
         """Persist paused/closed flags atomically."""
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"paused": paused, "closed": closed,
-                                       "changed_at": time.time()}), encoding="utf-8")
-            os.replace(tmp, self.path)
+            atomic_io.write_json(self.path, {
+                "paused": paused,
+                "closed": closed,
+                "changed_at": time.time(),
+            })
             self._cache = None
 
     def set_paused(self, paused: bool) -> None:
@@ -116,11 +117,10 @@ class MicState:
     def set_muted(self, muted: bool) -> None:
         """Persist the microphone mute flag as either muted or enabled."""
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"muted": bool(muted), "changed_at": time.time()}),
-                           encoding="utf-8")
-            os.replace(tmp, self.path)
+            atomic_io.write_json(self.path, {
+                "muted": bool(muted),
+                "changed_at": time.time(),
+            })
             self._cache = None
 
     def toggle(self) -> bool:
@@ -169,11 +169,10 @@ class RateState:
         """Persist a clamped speech rate (-10..10) and return the stored value."""
         value = max(-10, min(10, int(rate)))
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"rate": value, "changed_at": time.time()}),
-                           encoding="utf-8")
-            os.replace(tmp, self.path)
+            atomic_io.write_json(self.path, {
+                "rate": value,
+                "changed_at": time.time(),
+            })
             self._cache = None
         return value
 
@@ -192,12 +191,11 @@ def request_speech_interrupt(source: str = "manual") -> None:
     detected by the background listener).
     """
     try:
-        path = paths.SPEECH_INTERRUPT_PATH
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"at": time.time(), "pid": os.getpid(),
-                                   "source": source}), encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_io.write_json(paths.SPEECH_INTERRUPT_PATH, {
+            "at": time.time(),
+            "pid": os.getpid(),
+            "source": source,
+        })
     except OSError:
         pass
 

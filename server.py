@@ -45,6 +45,7 @@ from PIL import Image as PILImage
 from PIL import ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atomic_io  # noqa: E402
 import bginput  # noqa: E402
 import control_state  # noqa: E402
 import inputsim  # noqa: E402
@@ -338,12 +339,9 @@ def _touch_activity() -> None:
                 target_title = win32gui.GetWindowText(h)[:120]
             except win32gui.error:
                 pass
-        path = paths.STATE_DIR / "activity.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = paths.ACTIVITY_PATH
         data = {"updated_at": time.time(), "target": target_title}
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_io.write_json(path, data)
     except Exception:
         pass
 
@@ -1551,9 +1549,9 @@ def update_hud(
     (the HUD itself stays visible). Call this at task start, after each step,
     and with clear=True when done.
     """
-    path = paths.STATE_DIR / "hud.json"
+    path = paths.HUD_PATH
     if clear:
-        for target_path in (path, paths.STATE_DIR / "activity.json"):
+        for target_path in (path, paths.ACTIVITY_PATH):
             try:
                 target_path.unlink()
             except FileNotFoundError:
@@ -1575,10 +1573,7 @@ def update_hud(
         "target": target_title[:120],
         "updated_at": time.time(),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_io.write_json(path, data)
     _audit("HUD", title=data["title"], tasks=len(items), active=data["active"])
     return f"HUD updated: {data['title']} ({len(items)} tasks, active={data['active']})."
 

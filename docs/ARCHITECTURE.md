@@ -19,6 +19,8 @@
 - `winproc.py` — Windows process/mutex helpers: named-mutex context manager,
   mutex probe, hidden-console subprocess runner with stop checks and timeout
   termination.
+- `atomic_io.py` — atomic JSON writer using process/thread-unique temp files so
+  concurrent server processes cannot interleave writes to shared state files.
 - `bginput.py` — background routes: UI Automation patterns, posted window
   messages, and a `borrow` fallback that temporarily uses the real input and
   restores the user's cursor/focus.

@@ -10,10 +10,10 @@ from __future__ import annotations
 import json
 import os
 import time
-from pathlib import Path
 
 import psutil
 
+import atomic_io
 import control_state
 import paths
 
@@ -80,9 +80,7 @@ def register_session(pid: int | None = None) -> Path:
         "create_time": _process_create_time(target_pid),
         "started_at": time.time(),
     }
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_io.write_json(path, data)
     return path
 
 

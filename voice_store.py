@@ -6,6 +6,7 @@ import os
 import time
 from contextlib import contextmanager
 
+import atomic_io
 import paths
 import voice_errors
 import winproc
@@ -25,11 +26,7 @@ def write_activity(mode: str, text: str = "") -> None:
         "pid": os.getpid(),
     }
     try:
-        path = paths.VOICE_STATE_PATH
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_io.write_json(paths.VOICE_STATE_PATH, data)
     except OSError:
         pass
 
@@ -100,12 +97,7 @@ def inbox_read_unlocked() -> list[dict]:
 
 def inbox_write_unlocked(messages: list[dict]) -> None:
     """Atomically write inbox messages; caller must hold inbox_lock."""
-    path = paths.VOICE_INBOX_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
-    tmp.write_text(json.dumps({"messages": messages}, ensure_ascii=False),
-                   encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_io.write_json(paths.VOICE_INBOX_PATH, {"messages": messages})
 
 
 def inbox_add(text: str, duration: float = 0.0) -> None:
@@ -187,11 +179,7 @@ def read_daemon_status() -> dict | None:
 def write_daemon_status(data: dict) -> None:
     """Write daemon status atomically."""
     try:
-        path = paths.DAEMON_STATUS_PATH
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_io.write_json(paths.DAEMON_STATUS_PATH, data)
     except OSError:
         pass
 

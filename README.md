@@ -119,7 +119,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (146 tests).
+4. runs the test suite (147 tests).
 
 ## Requirements
 

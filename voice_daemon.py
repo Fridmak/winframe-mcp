@@ -35,7 +35,7 @@ TENTATIVE_CAPTURES: list[dict] = []
 _VOICE_SOURCE_FILES = (
     "voice.py", "voice_daemon.py", "voice_audio.py", "voice_engine.py",
     "voice_tts.py", "voice_store.py", "voice_errors.py", "winproc.py",
-    "control_state.py", "paths.py",
+    "control_state.py", "paths.py", "atomic_io.py",
 )
 
 
