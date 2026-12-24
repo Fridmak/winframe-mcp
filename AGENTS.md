@@ -14,7 +14,7 @@ When the user says "установи этот утил: <this repo URL>" or "ins
    - `Ctrl+Alt+K` pauses/resumes/reopens, `Ctrl+Alt+Q` closes access (hides HUD
      and keeps the server connected; the next tool call asks the user via a
      Yes/No dialog for permission), and `Ctrl+Alt+M` mutes/unmutes only the
-     microphone (voice input);
+     microphone (voice input); `Ctrl+Alt+S` stops the current spoken reply;
    - press `Ctrl+Alt+K` if the panel shows ПАУЗА.
 
 ## Runtime rules for agents using the MCP
@@ -28,6 +28,9 @@ When the user says "установи этот утил: <this repo URL>" or "ins
   steps, and before finishing, and handle queued messages before continuing.
   Keep spoken turns short, ask one question per `voice_ask`, never speak
   secrets, and stop on `VOICE_ABORTED`.
+  Barge-in stops TTS after ~2 s of user speech or via HUD «Прервать речь» /
+  `Ctrl+Alt+S`: `voice_ask` returns the interrupting speech; `VOICE_INTERRUPTED`
+  from `voice_say` means read it with `voice_inbox`/`voice_listen`.
   Microphone mute is user-only (`Ctrl+Alt+M` / HUD button): `MIC_MUTED` means do
   not listen or retry; `voice_say` and desktop control still work.
   `voice_status` is read-only and works while paused for setup checks.

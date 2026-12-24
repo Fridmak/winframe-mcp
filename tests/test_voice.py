@@ -28,6 +28,8 @@ def voice_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice, "_DAEMON_MUTEX_NAME",
                         f"Local\\WinFrameDaemonTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice, "ensure_daemon", lambda: True)
+    monkeypatch.setattr(killswitch, "SPEECH_INTERRUPT_PATH",
+                        tmp_path / "voice-interrupt.json")
     monkeypatch.setattr(killswitch, "STATE",
                         killswitch.ControlState(tmp_path / "control-state.json"))
     monkeypatch.setattr(killswitch, "MIC_STATE",
@@ -171,6 +173,43 @@ def test_audio_lock_is_exclusive_and_released(voice_env):
     assert not voice.audio_lock_busy()
     with voice.audio_lock():
         assert voice.audio_lock_busy()
+
+
+def test_speak_interrupted_by_user_clears_state(voice_env, monkeypatch):
+    def fake_run_tts(text, voice_name, rate, stop_check=None):
+        killswitch.request_speech_interrupt("barge_in")
+        reason = stop_check()
+        assert reason == voice._BARGE_IN_SENTINEL + ":barge_in"
+        raise voice.VoiceAborted(reason)
+
+    monkeypatch.setattr(voice, "_run_tts", fake_run_tts)
+    with pytest.raises(voice.VoiceInterrupted, match="started speaking") as exc:
+        voice.speak("Длинная фраза")
+    assert exc.value.source == "barge_in"
+    assert not voice.VOICE_STATE_PATH.exists()
+    assert not killswitch.SPEECH_INTERRUPT_PATH.exists()
+
+
+def test_manual_stop_interrupts_speech(voice_env, monkeypatch):
+    def fake_run_tts(text, voice_name, rate, stop_check=None):
+        killswitch.request_speech_interrupt()
+        reason = stop_check()
+        assert reason == voice._BARGE_IN_SENTINEL + ":manual"
+        raise voice.VoiceAborted(reason)
+
+    monkeypatch.setattr(voice, "_run_tts", fake_run_tts)
+    with pytest.raises(voice.VoiceInterrupted, match="stopped by the user") as exc:
+        voice.speak("Длинная фраза")
+    assert exc.value.source == "manual"
+
+
+def test_interrupt_request_must_be_fresh(voice_env):
+    assert voice._interrupt_requested(time.time()) is None
+    killswitch.request_speech_interrupt()
+    assert voice._interrupt_requested(time.time() - 1) == "manual"
+    assert voice._interrupt_requested(time.time() + 1) is None
+    killswitch.request_speech_interrupt("barge_in")
+    assert voice._interrupt_requested(time.time() - 1) == "barge_in"
 
 
 # ------------------------------------------------------------------- listening
@@ -336,6 +375,41 @@ def test_daemon_transcribe_job_discards_when_muted(voice_env, monkeypatch):
     assert not path.exists()
 
 
+def test_daemon_barge_in_interrupts_after_two_seconds_and_queues(voice_env, monkeypatch):
+    class InlineThread:
+        def __init__(self, target, args=(), kwargs=None, **kwargs_extra):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    fake = FakeSD(_blocks([(0.0, 3), (0.03, 50), (0.0, 30)]))
+    monkeypatch.setattr(voice, "_sd", lambda: fake)
+    monkeypatch.setattr(voice, "_daemon_control_reason", lambda: None)
+    monkeypatch.setattr(voice, "resolve_model", lambda: "gigaam_v3")
+    monkeypatch.setattr(voice, "resolve_language", lambda: "ru")
+    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: "подожди, я не договорил")
+    monkeypatch.setattr(voice, "audio_lock_busy", lambda: True)
+    monkeypatch.setattr(voice.threading, "Thread", InlineThread)
+    voice._daemon_barge_in_monitor()
+    assert killswitch.SPEECH_INTERRUPT_PATH.exists()
+    assert [m["text"] for m in voice.inbox()] == ["подожди, я не договорил"]
+    assert fake.streams[0].closed
+
+
+def test_daemon_barge_in_ignores_short_sounds(voice_env, monkeypatch):
+    fake = FakeSD(_blocks([(0.0, 3), (0.03, 20), (0.0, 40)]))
+    monkeypatch.setattr(voice, "_sd", lambda: fake)
+    monkeypatch.setattr(voice, "_daemon_control_reason", lambda: None)
+    monkeypatch.setattr(voice, "audio_lock_busy", lambda: fake.reads < 25)
+    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: pytest.fail("must not transcribe"))
+    voice._daemon_barge_in_monitor()
+    assert not killswitch.SPEECH_INTERRUPT_PATH.exists()
+    assert voice.inbox() == []
+    assert fake.streams[0].closed
+
+
 def test_transcribe_builds_hex_command(monkeypatch):
     monkeypatch.setattr(voice, "_find_hex", lambda: r"C:\hex\hex.com")
     captured = {}
@@ -436,7 +510,7 @@ def test_voice_hud_line_modes_and_staleness():
 def test_hud_render_grows_for_voice_line():
     _, base_buttons, base_h = overlay._render_hud_image("AI", "Блокнот", [], 0, 0,
                                                         False, None, None)
-    assert [b[4] for b in base_buttons] == ["pause", "close", "mic"]
+    assert [b[4] for b in base_buttons] == ["pause", "close", "mic", "interrupt"]
     _, _, voice_h = overlay._render_hud_image("AI", "Блокнот", [], 0, 0, False, None, None,
                                               "Слушаю ответ…")
     assert voice_h == base_h + 16
@@ -445,7 +519,7 @@ def test_hud_render_grows_for_voice_line():
     assert paused_h == base_h
     _, muted_buttons, muted_h = overlay._render_hud_image(
         "AI", "Блокнот", [], 0, 0, False, None, None, "", True)
-    assert [b[4] for b in muted_buttons] == ["pause", "close", "mic"]
+    assert [b[4] for b in muted_buttons] == ["pause", "close", "mic", "interrupt"]
     assert muted_h == base_h
 
 
@@ -471,6 +545,8 @@ def server_env(tmp_path, monkeypatch):
     monkeypatch.setattr(voice, "_DAEMON_MUTEX_NAME",
                         f"Local\\WinFrameDaemonToolTest-{os.getpid()}-{tmp_path.name}")
     monkeypatch.setattr(voice, "ensure_daemon", lambda: True)
+    monkeypatch.setattr(killswitch, "SPEECH_INTERRUPT_PATH",
+                        tmp_path / "voice-interrupt.json")
     monkeypatch.setattr(killswitch, "MIC_STATE",
                         killswitch.MicState(tmp_path / "voice-mute.json"))
     return server, state
@@ -531,6 +607,51 @@ def test_server_voice_inbox_tool(server_env, monkeypatch):
     assert captured == {"timeout_seconds": 0.0, "consume": False}
     killswitch.MIC_STATE.set_muted(True)
     assert json.loads(server.voice_inbox())["microphone_muted"] is True
+
+
+def test_server_voice_ask_returns_interrupting_speech(server_env, monkeypatch):
+    server, _ = server_env
+
+    def interrupted(*a, **k):
+        raise voice.VoiceInterrupted()
+
+    calls = []
+
+    def fake_listen(timeout_seconds=20.0, stop_check=None, min_created_at=None):
+        calls.append((timeout_seconds, min_created_at))
+        return "подожди, я не то спросил"
+
+    monkeypatch.setattr(server.voice_io, "speak", interrupted)
+    monkeypatch.setattr(server.voice_io, "listen", fake_listen)
+    out = server.voice_ask("Вопрос?", timeout_seconds=10)
+    assert out == "USER_SAID: подожди, я не то спросил"
+    assert calls and calls[0][0] == 10.0 and calls[0][1] is not None
+
+
+def test_server_voice_say_reports_interruption(server_env, monkeypatch):
+    server, _ = server_env
+
+    def interrupted(*a, **k):
+        raise voice.VoiceInterrupted()
+
+    monkeypatch.setattr(server.voice_io, "speak", interrupted)
+    out = server.voice_say("Длинная фраза")
+    assert out.startswith("VOICE_INTERRUPTED:")
+    assert "voice_inbox" in out
+
+
+def test_server_voice_ask_manual_stop_does_not_wait(server_env, monkeypatch):
+    server, _ = server_env
+
+    def interrupted(*a, **k):
+        raise voice.VoiceInterrupted("speech was stopped by the user", source="manual")
+
+    listened = []
+    monkeypatch.setattr(server.voice_io, "speak", interrupted)
+    monkeypatch.setattr(server.voice_io, "listen", lambda *a, **k: listened.append(1) or "x")
+    out = server.voice_ask("Вопрос?")
+    assert out.startswith("VOICE_INTERRUPTED:")
+    assert listened == []
 
 
 def test_server_voice_tool_outcomes(server_env, monkeypatch):
@@ -642,6 +763,15 @@ def test_overlay_mic_button_toggles_mic_state(voice_env):
     overlay.ClaudeCursor._do_action(fake, "mic")
     assert killswitch.MIC_STATE.is_muted() is False
     assert fake._hud_dirty is True
+
+
+def test_overlay_interrupt_button_requests_speech_stop(voice_env):
+    fake = types.SimpleNamespace(_hud_dirty=False)
+    overlay.ClaudeCursor._do_action(fake, "interrupt")
+    assert fake._hud_dirty is True
+    assert killswitch.SPEECH_INTERRUPT_PATH.exists()
+    data = json.loads(killswitch.SPEECH_INTERRUPT_PATH.read_text(encoding="utf-8"))
+    assert data["at"] > 0
 
 
 def test_close_runtime_files_clears_voice_marker(tmp_path, monkeypatch):

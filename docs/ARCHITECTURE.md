@@ -17,8 +17,9 @@
   `AttachThreadInput`/`SwitchToThisWindow`). Replaces PyAutoGUI.
 - `overlay.py` — Win32 layered windows rendered with Pillow (3–4x
   supersampling): per-monitor edge glow, compact task/status HUD with
-  Pause/Resume, Close-access and microphone mute/unmute buttons, virtual `AI`
-  cursor. Always visible while the server runs; excluded from screen capture.
+  Pause/Resume, Close-access, microphone mute/unmute and stop-speech buttons,
+  virtual `AI` cursor. Always visible while the server runs; excluded from
+  screen capture.
 - `killswitch.py` — shared `control-state.json` (`paused`, `closed`),
   `Ctrl+Alt+K` toggle/reopen, `Ctrl+Alt+Q` close, `Ctrl+Alt+M` microphone mute
   toggle, `MicState` (`voice-mute.json`, missing = unmuted, corrupt = muted),
@@ -30,9 +31,13 @@
   detection only while control is active, the HUD is visible and microphone
   input is unmuted; it transcribes each utterance through `hex transcribe`,
   deletes its WAV and appends the text to `voice-inbox.json` (newest 20,
-  serialized by `Local\WinFrameVoiceInbox`). Capture pauses while speaking
-  (`audio_lock_busy()`), writes a transient `voice.json` `ambient` marker for
-  the HUD (30 s heartbeat), and stops the stream on pause/close/HUD loss/mute.
+  serialized by `Local\WinFrameVoiceInbox`). While speaking, the listener
+  switches to a barge-in monitor: ~2 s of user speech sets
+  `voice-interrupt.json` (or `Ctrl+Alt+S`/HUD button requests it directly),
+  `speak` terminates the SAPI worker within one monitor tick and raises
+  `VoiceInterrupted`, and the interrupting utterance is still captured and
+  queued. Capture writes a transient `voice.json` `ambient` marker for the HUD
+  (30 s heartbeat) and stops the stream on pause/close/HUD loss/mute.
   `listen` waits on the inbox; `inbox` drains it; `MicMuted` aborts only
   listening when the user mutes the microphone and never blocks TTS.
 - `safety.py`, `resources.py`, `routing.py` — download/install command filter,
@@ -60,6 +65,9 @@
 - `voice-inbox.json` — shared queue of up to 20 background transcripts
   (`{id, text, created_at, duration}`), oldest first; serialized by
   `Local\WinFrameVoiceInbox` and consumed by `voice_inbox`/`voice_listen`.
+- `voice-interrupt.json` — transient `{at, pid}` request that stops an
+  in-flight SAPI utterance; written by barge-in, `Ctrl+Alt+S` or the HUD
+  stop-speech button and removed by `speak` when it finishes.
 - `voice-tmp/` — short-lived WAV recordings; each file is deleted in `finally`
   and leftovers older than 1 h are removed at server startup.
 - `tray-active.ico`, `tray-paused.ico`.
@@ -95,11 +103,14 @@ workspace's active recording untouched.
    speech. A singleton background listener captures only while control is
    active, the HUD is visible and microphone input is enabled; pause/close/HUD
    loss/mute closes the microphone within one ~50 ms audio block. TTS holds
-   `Local\WinFrameVoiceAudio`; capture pauses while it is held, so speaker output
-   is not transcribed. Transcribed utterances queue in `voice-inbox.json`
-   (newest 20); `voice_listen`/`voice_ask` read the queue and MCP is pull-based,
-   so speech is handled when the agent calls `voice_inbox`/`voice_listen` (MCP
-   cannot interrupt the model mid-turn). No audio or transcript leaves the PC.
+   `Local\WinFrameVoiceAudio`; while it is held, the listener switches to
+   barge-in monitoring and ~2 s of user speech (or the HUD stop button /
+   `Ctrl+Alt+S`) stops playback; the interrupting utterance is queued.
+   Transcribed utterances queue in `voice-inbox.json` (newest 20);
+   `voice_listen`/`voice_ask` read the queue and MCP is pull-based, so speech
+   is handled when the agent calls `voice_inbox`/`voice_listen` (MCP cannot
+   interrupt the model mid-turn for text generation, only stop its TTS).
+   No audio or transcript leaves the PC.
 8. Microphone mute (`Ctrl+Alt+M` / HUD button) is independent of pause/close:
    it aborts recording with `MIC_MUTED`, blocks `voice_listen`/`voice_ask` and
    stops the listener, while desktop tools, `voice_say` and already queued

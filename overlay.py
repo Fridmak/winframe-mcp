@@ -107,6 +107,11 @@ BTN_MIC_MUTED = {
     "hover": ((58, 38, 32, 255), (158, 92, 68, 255), (254, 215, 170, 255)),
     "pressed": ((34, 22, 20, 255), (96, 56, 44, 255), (245, 180, 130, 255)),
 }
+BTN_INTERRUPT = {
+    "normal": ((40, 28, 30, 255), (112, 62, 70, 255), (251, 190, 196, 255)),
+    "hover": ((56, 36, 38, 255), (152, 82, 92, 255), (254, 215, 219, 255)),
+    "pressed": ((30, 20, 22, 255), (90, 48, 56, 255), (240, 165, 172, 255)),
+}
 
 FONT_DIR = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 _FONT_CACHE: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
@@ -187,9 +192,12 @@ def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
     y += HUD_BTN_H
     mic_y = y + 8
     y = mic_y + HUD_BTN_H
+    int_y = y + 8
+    y = int_y + HUD_BTN_H
     y += 10
-    footer_cy = y + 5
-    card_h = y + 18
+    footer_cy = y + 4
+    footer_cy2 = y + 16
+    card_h = y + 29
 
     S = SS
     w_ss, h_ss = HUD_W * S, card_h * S
@@ -420,6 +428,10 @@ def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
             draw.polygon(
                 [(gx + 1.0) * S, (cy - 4.7) * S, (gx + 1.0) * S, (cy + 4.7) * S,
                  (gx + 9.0) * S, cy * S], fill=fg)
+        elif icon == "stop":
+            draw.rounded_rectangle(
+                [(gx + 1.3) * S, (cy - 3.8) * S, (gx + 8.7) * S, (cy + 3.8) * S],
+                radius=1.6 * S, fill=fg)
         elif icon in ("mic", "mic_off"):
             lw = max(1, round(1.3 * S))
             draw.rounded_rectangle(
@@ -456,18 +468,27 @@ def _render_hud_image(title: str, target: str, tasks: list[str], active: int,
                 BTN_MIC_MUTED if mic_muted else BTN_MIC_ON,
                 "mic_off" if mic_muted else "mic", btn_state("mic"),
                 width=full_w, y1=mic_y)
+    draw_button(px1, "Прервать речь", BTN_INTERRUPT, "stop",
+                btn_state("interrupt"), width=full_w, y1=int_y)
     buttons = [
         (px1, btn_y, px1 + btn_w, btn_y + HUD_BTN_H, "pause"),
         (cx1, btn_y, cx1 + btn_w, btn_y + HUD_BTN_H, "close"),
         (px1, mic_y, px1 + full_w, mic_y + HUD_BTN_H, "mic"),
+        (px1, int_y, px1 + full_w, int_y + HUD_BTN_H, "interrupt"),
     ]
 
     # ---- footer hotkeys hint ----
-    hint = _ellipsize(
+    hint1 = _ellipsize(
         draw,
-        "Ctrl+Alt+K — пауза · Ctrl+Alt+M — микрофон · Ctrl+Alt+Q — закрыть",
+        "Ctrl+Alt+K — пауза/продолжить · Ctrl+Alt+Q — закрыть доступ",
         footer_font, (HUD_W - 28) * S)
-    draw.text(((HUD_W / 2) * S, (footer_cy + 0.5) * S), hint,
+    draw.text(((HUD_W / 2) * S, (footer_cy + 0.5) * S), hint1,
+              font=footer_font, fill=DIM, anchor="mm")
+    hint2 = _ellipsize(
+        draw,
+        "Ctrl+Alt+M — микрофон · Ctrl+Alt+S — прервать речь",
+        footer_font, (HUD_W - 28) * S)
+    draw.text(((HUD_W / 2) * S, (footer_cy2 + 0.5) * S), hint2,
               font=footer_font, fill=DIM, anchor="mm")
 
     # downsample card to 1x with LANCZOS
@@ -1136,6 +1157,10 @@ class ClaudeCursor:
             return
         if action == "mic":
             self._mic_state.toggle()
+            self._hud_dirty = True
+            return
+        if action == "interrupt":
+            killswitch.request_speech_interrupt()
             self._hud_dirty = True
             return
         if action == "close":

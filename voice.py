@@ -55,6 +55,7 @@ MAX_INBOX_MESSAGES = 20
 MAX_INBOX_TEXT = 8000
 MAX_DAEMON_TRANSCRIBERS = 4
 DAEMON_HIDDEN_EXIT_SECONDS = 180.0
+BARGE_IN_SPEECH_SECONDS = 2.0
 
 _AUDIO_MUTEX_NAME = "Local\\WinFrameVoiceAudio"
 _INBOX_MUTEX_NAME = "Local\\WinFrameVoiceInbox"
@@ -73,6 +74,16 @@ class VoiceAborted(VoiceError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class VoiceInterrupted(VoiceError):
+    """Playback stopped because the user spoke or pressed stop."""
+
+    def __init__(self, reason: str = "the user started speaking",
+                 source: str = "barge_in") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.source = source
 
 
 class NoSpeech(RuntimeError):
@@ -203,6 +214,21 @@ def _stop_reason(stop_check) -> str | None:
     except Exception:
         return "control state is unavailable"
     return str(reason) if reason else None
+
+
+_BARGE_IN_SENTINEL = "__winframe_barge_in__"
+
+
+def _interrupt_requested(since: float) -> str | None:
+    """Return the stop source when a manual or barge-in stop was requested after since."""
+    try:
+        data = json.loads(killswitch.SPEECH_INTERRUPT_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or float(data.get("at") or 0) < since:
+            return None
+        source = str(data.get("source") or "manual")
+        return source if source in ("manual", "barge_in") else "manual"
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 # ------------------------------------------------------------------ voice inbox
@@ -466,6 +492,115 @@ def _daemon_transcribe_job(wav_path: Path, started_at: float) -> None:
         _DAEMON_TRANSCRIBE_SLOTS.release()
 
 
+def _daemon_barge_in_monitor() -> None:
+    """While TTS plays, listen for ~2 s of user speech and stop playback.
+
+    Speech captured after a barge-in is still transcribed and queued once the
+    user's utterance ends. Short sounds (< BARGE_IN_SPEECH_SECONDS) are discarded
+    and normal listening resumes when playback ends. Stop reasons (pause,
+    close, hidden HUD, mute) close the microphone immediately.
+    """
+    if _daemon_control_reason():
+        return
+    try:
+        import numpy as np
+        sd = _sd()
+    except Exception:
+        return
+    block_seconds = BLOCK_FRAMES / SAMPLE_RATE
+    threshold = 0.012
+    noise_floor = 0.004
+    speech_run = 0
+    started = False
+    pre_roll = deque(maxlen=6)
+    captured: list = []
+    speech_blocks = 0
+    silence_frames = 0
+    interrupt_sent = False
+    started_at = 0.0
+    try:
+        with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
+                            dtype="float32", blocksize=BLOCK_FRAMES) as stream:
+            while True:
+                if _daemon_control_reason():
+                    return
+                if not interrupt_sent and not audio_lock_busy():
+                    return
+                data, _overflowed = stream.read(BLOCK_FRAMES)
+                x = data[:, 0] if getattr(data, "ndim", 1) > 1 else data
+                x = np.array(x, dtype=np.float32, copy=True).reshape(-1)
+                rms = float(np.sqrt(np.mean(x * x))) if x.size else 0.0
+                if not started:
+                    if rms >= threshold:
+                        speech_run += 1
+                        pre_roll.append(x)
+                        if speech_run >= 2:
+                            started = True
+                            captured = list(pre_roll)
+                            speech_blocks = 2
+                            silence_frames = 0
+                            started_at = time.time()
+                    else:
+                        speech_run = 0
+                        pre_roll.append(x)
+                        if rms < noise_floor:
+                            noise_floor = 0.7 * noise_floor + 0.3 * rms
+                        else:
+                            noise_floor = 0.97 * noise_floor + 0.03 * rms
+                        threshold = max(0.009, min(0.08, noise_floor * 3.5))
+                else:
+                    captured.append(x)
+                    if rms >= threshold * 0.65:
+                        speech_blocks += 1
+                        silence_frames = 0
+                    else:
+                        silence_frames += 1
+                    if (not interrupt_sent
+                            and speech_blocks * block_seconds >= BARGE_IN_SPEECH_SECONDS):
+                        interrupt_sent = True
+                        killswitch.request_speech_interrupt("barge_in")
+                    if interrupt_sent and silence_frames * block_seconds >= DEFAULT_SILENCE_SECONDS:
+                        break
+                    if (not interrupt_sent
+                            and silence_frames * block_seconds >= DEFAULT_SILENCE_SECONDS):
+                        # Too short to be an intentional interruption; keep watching.
+                        started = False
+                        speech_run = 0
+                        pre_roll.clear()
+                        captured = []
+                        speech_blocks = 0
+                        silence_frames = 0
+                        if not audio_lock_busy():
+                            return
+    except Exception:
+        return
+    if not interrupt_sent or not captured:
+        return
+    wav_path: Path | None = None
+    try:
+        TMP_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="voice-", suffix=".wav", dir=str(TMP_DIR))
+        os.close(fd)
+        wav_path = Path(tmp_name)
+        _write_wav(wav_path, captured, SAMPLE_RATE)
+    except Exception:
+        if wav_path is not None:
+            try:
+                wav_path.unlink()
+            except OSError:
+                pass
+        return
+    if not _DAEMON_TRANSCRIBE_SLOTS.acquire(blocking=False):
+        try:
+            wav_path.unlink()
+        except OSError:
+            pass
+        return
+    threading.Thread(target=_daemon_transcribe_job,
+                     args=(wav_path, started_at),
+                     name="voice-transcribe", daemon=True).start()
+
+
 def _daemon_loop() -> int:
     """Continuously capture and queue utterances while control and mic are active."""
     global _LAST_AMBIENT_HEARTBEAT
@@ -480,7 +615,7 @@ def _daemon_loop() -> int:
     try:
         while True:
             now = time.monotonic()
-            if _daemon_control_reason() or audio_lock_busy():
+            if _daemon_control_reason():
                 _clear_ambient_state()
                 if _hud_visible():
                     hidden_since = None
@@ -490,6 +625,12 @@ def _daemon_loop() -> int:
                     elif now - hidden_since >= DAEMON_HIDDEN_EXIT_SECONDS:
                         return 0
                 time.sleep(0.12)
+                continue
+            if audio_lock_busy():
+                _clear_ambient_state()
+                _daemon_barge_in_monitor()
+                if audio_lock_busy():
+                    time.sleep(0.1)
                 continue
             hidden_since = None
             _write_state("ambient")
@@ -820,11 +961,39 @@ def speak(text: str, voice: str | None = None, rate: int = 0,
         reason = _stop_reason(stop_check)
         if reason:
             raise VoiceAborted(reason)
+        try:
+            killswitch.SPEECH_INTERRUPT_PATH.unlink()
+        except OSError:
+            pass
+        started_at = time.time()
+
+        def stop_or_barge() -> str | None:
+            reason = _stop_reason(stop_check)
+            if reason:
+                return reason
+            source = _interrupt_requested(started_at)
+            if source:
+                return f"{_BARGE_IN_SENTINEL}:{source}"
+            return None
+
         _write_state("speaking", normalized[:100])
         try:
-            _run_tts(normalized, selected_voice, rate_value, stop_check)
+            try:
+                _run_tts(normalized, selected_voice, rate_value, stop_or_barge)
+            except VoiceAborted as exc:
+                prefix = f"{_BARGE_IN_SENTINEL}:"
+                if exc.reason.startswith(prefix):
+                    source = exc.reason[len(prefix):]
+                    if source == "barge_in":
+                        raise VoiceInterrupted("the user started speaking", source="barge_in") from None
+                    raise VoiceInterrupted("speech was stopped by the user", source="manual") from None
+                raise
         finally:
             clear_state()
+            try:
+                killswitch.SPEECH_INTERRUPT_PATH.unlink()
+            except OSError:
+                pass
 
 
 # ----------------------------------------------------------------- speech-to-text

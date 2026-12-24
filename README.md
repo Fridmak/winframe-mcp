@@ -51,6 +51,9 @@ Two local MCP servers:
   microphone input: when muted, `voice_listen` and `voice_ask` return
   `MIC_MUTED: ...` while desktop control and `voice_say` keep working; already
   queued inbox messages remain readable and only the user can unmute.
+  Barge-in stops playback after about 2 s of meaningful user speech: `voice_ask`
+  returns the interrupting speech, `voice_say` returns `VOICE_INTERRUPTED`, and
+  the HUD «Прервать речь» button or `Ctrl+Alt+S` stops speech immediately.
 - **`winframe_system`** (8 system tools, patched Windows-MCP 0.9.1): `PowerShell`,
   `FileSystem`, `Registry`, `Process`, `Clipboard`, `Notification`, `Scrape`,
   `ControlStatus`. Built-in Windows-MCP desktop control and GUI tools are
@@ -64,6 +67,9 @@ Safety / control model:
   input only. Control stays active and `voice_say` still speaks; `voice_listen`
   and `voice_ask` refuse with `MIC_MUTED` until the user unmutes. The choice
   persists across pauses/restarts (`voice-mute.json`); only the user can toggle it.
+- `Ctrl+Alt+S` or the HUD «Прервать речь» button: stop the current spoken reply
+  immediately. The background listener also stops playback after ~2 s of
+  meaningful user speech (barge-in).
 - `Ctrl+Alt+Q` or «Закрыть доступ»: latch closed+paused, clear tasks and hide
   the HUD/glow, but **keep the server connected**. Both MCP servers refuse tools
   while closed. The next tool call from an agent shows the user a topmost Yes/No
@@ -94,7 +100,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (123 tests).
+4. runs the test suite (132 tests).
 
 ## Requirements
 
@@ -123,8 +129,9 @@ State files live in `%LOCALAPPDATA%\winframe`:
 `voice.json` and `voice-tmp/` (temporary WAVs are deleted after each call and
 stale recordings older than 1 h are cleaned at server startup), persistent
 `voice-mute.json` (user microphone mute), `voice-inbox.json` (shared queue of
-up to 20 background transcripts), plus tray icons. `actions.log` in the repo
-directory is rotated automatically.
+up to 20 background transcripts), transient `voice-interrupt.json` (stop
+request), plus tray icons. `actions.log` in the repo directory is rotated
+automatically.
 
 ## Limitations
 
@@ -139,8 +146,9 @@ directory is rotated automatically.
   shrink (then use `coords="screenshot"` or scale by the note).
 - Voice recognition uses Hex's local model and needs the Hex app; speech output
   uses installed Windows SAPI voices (Russian Irina when present). Speaker
-  playback can echo into a microphone, so headphones give the best results; the
-  listener pauses capture while `voice_say` plays. Voice tools require active
+  playback can echo into a microphone, so headphones give the best results;
+  during `voice_say` the listener switches to barge-in monitoring, so speaker
+  echo can stop speech early on loud speakers. Voice tools require active
   control with a visible HUD. While the microphone is enabled, the background
   listener runs continuously (no wake word) and queues speech, but MCP cannot
   interrupt the model mid-turn: queued speech is handled when the agent calls

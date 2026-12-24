@@ -283,6 +283,12 @@ VOICE (optional local speech):
     stops and voice_listen/voice_ask return `MIC_MUTED: ...`; voice_say and
     desktop tools still work, and already queued inbox messages can still be
     read. Do not retry listening; continue working or wait for the user.
+  * Barge-in: while voice_say/voice_ask is playing, about 2 s of meaningful
+    user speech stops playback automatically. voice_ask then waits for and
+    returns the interrupting speech as `USER_SAID: ...`; voice_say returns
+    `VOICE_INTERRUPTED: ...`, so call voice_inbox/voice_listen to read what the
+    user said and respond to it. The user can also stop speech immediately with
+    the HUD "Прервать речь" button or Ctrl+Alt+S.
 """
 
 mcp = MCPServer("winframe", instructions=INSTRUCTIONS, version="1.0.0")
@@ -1468,6 +1474,11 @@ def control_status() -> str:
 def _voice_call(action: str, fn) -> str:
     try:
         return fn()
+    except voice_io.VoiceInterrupted:
+        _audit("VOICE_INTERRUPTED", action=action)
+        return ("VOICE_INTERRUPTED: the user started speaking, so playback stopped. "
+                "Call voice_inbox or voice_listen to read what the user said, then "
+                "respond to it.")
     except voice_io.MicMuted:
         _audit("VOICE_MIC_MUTED", action=action)
         return ("MIC_MUTED: the user muted microphone input (HUD microphone button or "
@@ -1515,10 +1526,13 @@ def voice_say(text: str, voice: str = "", rate: int = 0) -> str:
     unmatched fragment uses the Russian SAPI voice when installed, otherwise the
     system default. rate: integer -10..10 (0 normal; negative slower, positive
     faster).
-    Returns "SPOKEN: <preview>", "VOICE_ABORTED: ..." if the user pauses/closes
-    access or hides the HUD during playback, or "error: ...". Audio stays local and
-    does not change focus or clipboard. Works even while microphone input is muted.
-    Prefer voice_ask for spoken questions."""
+    Returns "SPOKEN: <preview>", "VOICE_INTERRUPTED: ..." when playback stops
+    because the user started speaking for ~2 s or pressed the stop button/hotkey
+    (call voice_inbox/voice_listen to read the interrupting speech),
+    "VOICE_ABORTED: ..." if the user pauses/closes access or hides the HUD
+    during playback, or "error: ...". Audio stays local and does not change
+    focus or clipboard. Works even while microphone input is muted. Prefer
+    voice_ask for spoken questions."""
     return _voice_call("say", lambda: _voice_say_impl(text, voice, rate))
 
 
@@ -1584,12 +1598,21 @@ def voice_ask(text: str, timeout_seconds: float = 20.0,
     Returns the same outcomes as voice_listen ("USER_SAID: ...", "NO_SPEECH: ...",
     "VOICE_ABORTED: ...", "MIC_MUTED: ...", "error: ..."); if the microphone is
     muted before the call, nothing is spoken and voice_ask returns "MIC_MUTED: ...".
-    If VOICE_ABORTED occurs before listening, no reply is awaited. Keep spoken
+    If the user starts speaking over the question (barge-in), playback stops and
+    the interrupting speech is returned as "USER_SAID: ..." once uttered. If
+    VOICE_ABORTED occurs before listening, no reply is awaited. Keep spoken
     replies short and conversational."""
     def run() -> str:
         if killswitch.MIC_STATE.is_muted():
             raise voice_io.MicMuted()
-        _voice_say_impl(text, voice, rate)
+        started_at = time.time()
+        try:
+            _voice_say_impl(text, voice, rate)
+        except voice_io.VoiceInterrupted as exc:
+            _audit("VOICE_INTERRUPTED", action="ask", source=exc.source)
+            if exc.source != "barge_in":
+                raise
+            return _voice_listen_impl(timeout_seconds, min_created_at=started_at)
         stop = _voice_stop_reason()
         if stop:
             raise voice_io.VoiceAborted(stop)
