@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections import deque
 from pathlib import Path
 
@@ -46,11 +47,14 @@ _VOICE_SOURCE_FILES = (
 def hud_visible() -> bool:
     """True when any WinFrame HUD window is currently visible on screen."""
     try:
+        import ctypes
+        from ctypes import wintypes
         import win32gui
     except Exception:
         return False
     found = False
 
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def callback(hwnd, _lparam):
         nonlocal found
         try:
@@ -63,7 +67,7 @@ def hud_visible() -> bool:
         return True
 
     try:
-        win32gui.EnumWindows(callback, None)
+        ctypes.windll.user32.EnumWindows(callback, 0)
     except Exception:
         return False
     return found
@@ -93,6 +97,18 @@ def write_daemon_status() -> None:
         "started_at": time.time(),
         "code_mtime": code_mtime(),
     })
+
+
+def log_daemon(message: str) -> None:
+    """Append one diagnostic line to the daemon log, rotating at 64 KiB."""
+    try:
+        log_path = paths.DAEMON_LOG_PATH
+        if log_path.exists() and log_path.stat().st_size > 65536:
+            log_path.unlink()
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%H:%M:%S')} pid={os.getpid()} {message}\n")
+    except OSError:
+        pass
 
 
 def clear_daemon_status() -> None:
@@ -464,7 +480,8 @@ def barge_in_monitor() -> None:
                         silence_frames = 0
                         if not voice_tts.audio_lock_busy():
                             return
-    except Exception:
+    except Exception as exc:
+        log_daemon(f"barge_in_error {type(exc).__name__}: {exc}")
         return
     if interrupt_sent and captured:
         queue_capture_frames(captured, started_at)
@@ -528,7 +545,7 @@ def _run_daemon_loop() -> int:
                     stop_check=capture_stop_reason, flush_on_mute=True,
                     on_partial=on_partial)
             except (voice_errors.MicMuted, voice_errors.VoiceAborted,
-                    voice_errors.NoSpeech, voice_errors.VoiceError):
+                    voice_errors.NoSpeech, voice_errors.VoiceError) as exc:
                 invalidate_live()
                 clear_ambient_state()
                 try:
@@ -537,14 +554,18 @@ def _run_daemon_loop() -> int:
                     pass
                 if control_reason() or voice_tts.audio_lock_busy():
                     time.sleep(0.08)
+                else:
+                    log_daemon(f"capture_stopped {type(exc).__name__}: {exc}")
                 continue
-            except Exception:
+            except Exception as exc:
                 invalidate_live()
                 clear_ambient_state()
                 try:
                     wav_path.unlink()
                 except OSError:
                     pass
+                log_daemon("capture_crashed: " + " | ".join(
+                    traceback.format_exc(limit=4).strip().splitlines()))
                 time.sleep(0.3)
                 continue
             invalidate_live()

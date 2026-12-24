@@ -31,6 +31,7 @@ def voice_env(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "VOICE_LIVE_PATH", tmp_path / "voice-live.json")
     monkeypatch.setattr(paths, "VOICE_INBOX_PATH", tmp_path / "voice-inbox.json")
     monkeypatch.setattr(paths, "DAEMON_STATUS_PATH", tmp_path / "voice-daemon.json")
+    monkeypatch.setattr(paths, "DAEMON_LOG_PATH", tmp_path / "voice-daemon.log")
     monkeypatch.setattr(paths, "VOICE_TMP_DIR", tmp_path / "voice-tmp")
     monkeypatch.setattr(voice_tts, "AUDIO_MUTEX_NAME",
                         f"Local\\WinFrameVoiceTest-{os.getpid()}-{tmp_path.name}")
@@ -307,6 +308,29 @@ def test_record_wav_partial_callback_error_is_ignored(voice_env, monkeypatch):
     path = voice_env / "clip.wav"
     voice_audio.record_wav(path, 4, 0.4, on_partial=broken)
     assert path.exists()
+
+
+def test_noise_reduction_attenuates_steady_background(voice_env):
+    rng = np.random.default_rng(7)
+    noise_frames = [rng.normal(0, 0.01, voice_audio.BLOCK_FRAMES).astype(np.float32)
+                    for _ in range(8)]
+    profile = voice_audio._noise_profile(noise_frames)
+    assert profile is not None
+    quiet = rng.normal(0, 0.01, voice_audio.BLOCK_FRAMES).astype(np.float32)
+    cleaned = voice_audio._denoise_frame(quiet, profile)
+    rms_before = float(np.sqrt(np.mean(quiet * quiet)))
+    rms_after = float(np.sqrt(np.mean(cleaned * cleaned)))
+    assert rms_after < rms_before * 0.6
+    untouched = voice_audio._denoise_frame(quiet, None)
+    assert untouched is quiet
+
+
+def test_record_wav_rejects_steady_background_noise(voice_env, monkeypatch):
+    fake = FakeSD(_blocks([(0.01, 25)]))
+    monkeypatch.setattr(voice_audio, "open_sd", lambda: fake)
+    with pytest.raises(voice_errors.NoSpeech):
+        voice_audio.record_wav(voice_env / "noise.wav", 1.0, 0.4)
+    assert fake.streams[0].closed
 
 
 def test_record_wav_no_speech_raises_and_releases_mic(voice_env, monkeypatch):
@@ -870,6 +894,7 @@ def server_env(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "VOICE_LIVE_PATH", tmp_path / "voice-live.json")
     monkeypatch.setattr(paths, "VOICE_INBOX_PATH", tmp_path / "voice-inbox.json")
     monkeypatch.setattr(paths, "DAEMON_STATUS_PATH", tmp_path / "voice-daemon.json")
+    monkeypatch.setattr(paths, "DAEMON_LOG_PATH", tmp_path / "voice-daemon.log")
     monkeypatch.setattr(paths, "VOICE_TMP_DIR", tmp_path / "voice-tmp")
     monkeypatch.setattr(voice_tts, "AUDIO_MUTEX_NAME",
                         f"Local\\WinFrameVoiceToolTest-{os.getpid()}-{tmp_path.name}")

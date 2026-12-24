@@ -42,7 +42,10 @@ Two local MCP servers:
   one utterance; override with `WINFRAME_VOICE_SILENCE_SECONDS`, 0.4..5 s),
   transcribes them through the installed Hex app (local API with
   `hex transcribe` CLI fallback) and queues them in `voice-inbox.json`
-  (newest 20), even while the agent is busy. While the user is still speaking,
+  (newest 20), even while the agent is busy. The listener calibrates the
+  background noise floor and applies a soft spectral gate before transcription,
+  so steady ambient noise neither triggers listening nor pollutes transcripts.
+  While the user is still speaking,
   a best-effort live partial transcript is refreshed about once per second:
   the HUD shows `Слушаю: …`, and `voice_inbox` returns it in the non-consuming
   `live` field. `voice_inbox` returns queued transcripts with `age_seconds` and
@@ -124,7 +127,7 @@ It performs:
    updated tool instructions, `~/.windows-mcp/config.toml`);
 3. merges both servers into `~/.config/opencode/opencode.json` (backup kept as
    `.bak-mcp-install`; existing keys are preserved);
-4. runs the test suite (156 tests).
+4. runs the test suite (158 tests).
 
 ## Requirements
 
@@ -159,7 +162,7 @@ older than 1 h are cleaned at server startup), persistent
 speech rate), `voice-inbox.json` (shared queue of
 up to 20 background transcripts), transient `voice-interrupt.json` (stop
 request) and `voice-daemon.json` (listener pid/code stamp used to replace a
-stale listener after updates), plus `sessions/` markers for connected MCP server
+stale listener after updates), `voice-daemon.log` (daemon diagnostics), plus `sessions/` markers for connected MCP server
 processes and tray icons. `actions.log` in the repo directory is rotated
 automatically.
 

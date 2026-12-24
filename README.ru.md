@@ -31,7 +31,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
   фразу; порог задаётся `WINFRAME_VOICE_SILENCE_SECONDS`, 0.4..5 с), распознаёт
   их через Hex (сначала локальный API приложения, при недоступности —
   `hex transcribe`) и складывает в `voice-inbox.json` (последние 20), даже
-  когда агент занят. Пока пользователь ещё говорит, примерно раз в секунду
+  когда агент занят. Слушатель калибрует уровень фонового шума и применяет
+  мягкое спектральное шумоподавление перед распознаванием, поэтому ровный
+  фоновый шум не запускает прослушивание и не засоряет текст. Пока
+  пользователь ещё говорит, примерно раз в секунду
   обновляется промежуточный текст: HUD показывает `Слушаю: …`, а `voice_inbox`
   отдаёт его в поле `live` (очередь не расходует). `voice_inbox` забирает
   очередь и отдаёт `age_seconds` и `said_at`; `voice_listen` по умолчанию ждёт
@@ -95,7 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 Скрипт создаёт `.venv`, ставит зависимости, ставит и патчит `windows-mcp==0.9.1`,
 прописывает оба сервера в `~/.config/opencode/opencode.json` (с бэкапом
-`.bak-mcp-install`), запускает тесты (156).
+`.bak-mcp-install`), запускает тесты (158).
 
 Файлы состояния лежат в `%LOCALAPPDATA%\winframe`: `control-state.json`,
 `hud.json`, `activity.json`, `hud-pos.json`, временные `voice.json`,
@@ -105,7 +108,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 пользователем), `voice-rate.json` (скорость речи SAPI), `voice-inbox.json`
 (общая очередь до 20 фоновых расшифровок), временный `voice-interrupt.json`
 (запрос остановки речи), `voice-daemon.json` (pid и версия кода слушателя для
-замены устаревшего процесса после обновления), `sessions/` (маркеры подключённых
+замены устаревшего процесса после обновления), `voice-daemon.log`
+(диагностика слушателя), `sessions/` (маркеры подключённых
 MCP-серверов) и иконки трея. `actions.log` в папке репозитория ротируется
 автоматически.
 

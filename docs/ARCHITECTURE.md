@@ -49,7 +49,8 @@
   - `voice_store.py` — activity marker (`voice.json`), live partial marker
     (`voice-live.json`), inbox queue persistence under
     `Local\WinFrameVoiceInbox`, daemon status file, temp-WAV cleanup.
-  - `voice_audio.py` — `sounddevice` capture, VAD utterance recording with
+  - `voice_audio.py` — `sounddevice` capture, noise-floor calibration and soft
+    spectral noise gate before transcription, VAD utterance recording with
     `flush_on_mute`, periodic `on_partial` snapshots for live text, WAV
     encoding. Trailing silence defaults to 1.6 s (`DEFAULT_SILENCE_SECONDS`,
     overridable via `WINFRAME_VOICE_SILENCE_SECONDS`, 0.4..5 s) so natural
@@ -110,6 +111,8 @@
   stop-speech button and removed by `speak` when it finishes.
 - `voice-daemon.json` — listener `pid`, `started_at` and `code_mtime` stamp;
   `ensure_daemon` replaces a running listener whose voice module code changed.
+- `voice-daemon.log` — diagnostic lines for unexpected capture/barge-in
+  errors (rotated at 64 KiB) to make listener failures visible without stderr.
 - `sessions/session-<pid>.json` — connected MCP server marker (`pid`,
   `create_time`, `started_at`); removed on clean disconnect and stale PIDs are
   cleaned on startup/scan. Closing the last live session calls `close_control`.

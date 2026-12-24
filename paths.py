@@ -20,6 +20,7 @@ VOICE_STATE_PATH = STATE_DIR / "voice.json"
 VOICE_LIVE_PATH = STATE_DIR / "voice-live.json"
 VOICE_INBOX_PATH = STATE_DIR / "voice-inbox.json"
 DAEMON_STATUS_PATH = STATE_DIR / "voice-daemon.json"
+DAEMON_LOG_PATH = STATE_DIR / "voice-daemon.log"
 VOICE_TMP_DIR = STATE_DIR / "voice-tmp"
 
 HUD_PATH = STATE_DIR / "hud.json"

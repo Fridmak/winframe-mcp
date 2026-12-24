@@ -19,6 +19,11 @@ SILENCE_ENV = "WINFRAME_VOICE_SILENCE_SECONDS"
 MIN_SILENCE_SECONDS = 0.4
 MAX_SILENCE_SECONDS = 5.0
 PARTIAL_INTERVAL_SECONDS = 1.0
+CALIBRATION_BLOCKS = 5
+NOISE_PROFILE_SECONDS = 0.75
+NOISE_REDUCTION_ALPHA = 1.6
+NOISE_REDUCTION_FLOOR = 0.12
+SPEECH_START_BLOCKS = 3
 
 
 def endpoint_silence_seconds() -> float:
@@ -44,6 +49,28 @@ def open_sd():
             "to enable microphone input"
         ) from exc
     return sd
+
+
+def _noise_profile(frames: list):
+    """Average magnitude spectrum of silent blocks, or None when too few."""
+    if len(frames) < 3:
+        return None
+    import numpy as np
+    magnitudes = [np.abs(np.fft.rfft(frame)) for frame in frames]
+    return np.mean(magnitudes, axis=0)
+
+
+def _denoise_frame(frame, noise_magnitude):
+    """Apply a soft spectral gate using the measured background noise profile."""
+    if noise_magnitude is None:
+        return frame
+    import numpy as np
+    spectrum = np.fft.rfft(frame)
+    magnitude = np.abs(spectrum)
+    threshold = NOISE_REDUCTION_ALPHA * noise_magnitude
+    gain = np.clip(1.0 - threshold / np.maximum(magnitude, 1e-9),
+                   NOISE_REDUCTION_FLOOR, 1.0)
+    return np.fft.irfft(spectrum * gain, n=len(frame)).astype(np.float32)
 
 
 def write_wav(path: Path, frames: list, sr: int = SAMPLE_RATE) -> None:
@@ -86,17 +113,21 @@ def record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
 
     block_seconds = BLOCK_FRAMES / SAMPLE_RATE
     noise_floor = 0.001
-    threshold = 0.005
+    threshold = 0.006
     speech_run = 0
     started = False
     silence_frames = 0
     blocks_read = 0
     elapsed = 0.0
-    pre_roll = deque(maxlen=6)
+    pre_roll = deque(maxlen=8)
     captured: list = []
     speech_started_at = 0.0
     next_partial_frames = 0
     partial_interval_frames = max(1, int(round(PARTIAL_INTERVAL_SECONDS / block_seconds)))
+    noise_blocks: deque = deque(
+        maxlen=max(1, int(round(NOISE_PROFILE_SECONDS / block_seconds))))
+    calibration: list[float] = []
+    noise_magnitude = None
 
     try:
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
@@ -117,25 +148,39 @@ def record_wav(path: Path, timeout_seconds: float, silence_seconds: float,
                 elapsed = blocks_read * block_seconds
 
                 if not started:
-                    if rms >= threshold:
+                    calibrating = len(calibration) < CALIBRATION_BLOCKS
+                    if calibration and rms > max(0.012, max(calibration) * 4.0):
+                        # Speech started during calibration: freeze a low floor.
+                        calibrating = False
+                    if calibrating:
+                        calibration.append(rms)
+                        noise_blocks.append(x)
+                        pre_roll.append(x)
+                        if len(calibration) == CALIBRATION_BLOCKS:
+                            noise_floor = max(1e-5, min(0.025, min(calibration)))
+                            threshold = max(0.006, min(0.04, noise_floor * 3.5))
+                    elif rms >= threshold:
                         speech_run += 1
                         pre_roll.append(x)
-                        if speech_run >= 2:
+                        if speech_run >= SPEECH_START_BLOCKS:
                             started = True
-                            captured = list(pre_roll)
+                            noise_magnitude = _noise_profile(list(noise_blocks))
+                            captured = [_denoise_frame(frame, noise_magnitude)
+                                        for frame in pre_roll]
                             silence_frames = 0
                             speech_started_at = time.time()
                             next_partial_frames = len(captured) + partial_interval_frames
                     else:
                         speech_run = 0
                         pre_roll.append(x)
+                        noise_blocks.append(x)
                         if rms < noise_floor:
                             noise_floor = 0.7 * noise_floor + 0.3 * rms
                         else:
                             noise_floor = 0.97 * noise_floor + 0.03 * rms
-                        threshold = max(0.004, min(0.05, noise_floor * 3.5))
+                        threshold = max(0.006, min(0.04, noise_floor * 3.5))
                 else:
-                    captured.append(x)
+                    captured.append(_denoise_frame(x, noise_magnitude))
                     if rms < threshold * 0.65:
                         silence_frames += 1
                     else:
